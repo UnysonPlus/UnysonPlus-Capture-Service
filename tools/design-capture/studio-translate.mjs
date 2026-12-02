@@ -94,7 +94,7 @@ Answer with JSON only: {"texts": [...], "scripts": [...]} with the same number o
 
 /**
  * Translates a project into `to` (a two-letter language code). voice: a voice id for the new voice-overs (a Piper id,
- * or voicebox:<profile> to keep a Voicebox voice); default: the kit's free voice for that language. Returns the new
+ * or voicebox:<profile> / voicestudio:<name> to keep the person's own voice); default: the kit's free voice for that language. Returns the new
  * project's id and link, and what to look at.
  */
 export async function translateProject({ project, to, voice, name, onStep = () => {} }) {
@@ -108,7 +108,7 @@ export async function translateProject({ project, to, voice, name, onStep = () =
   // The voice the new voice-overs are spoken in.
   let vid = voice || voiceForLanguage(lang);
   if (vid && vid.startsWith('voicebox:') && !VOICEBOX_LANGUAGES.includes(lang)) throw Object.assign(new Error(`Voicebox voices do not speak ${langName}; leave the voice out to use the free ${langName} voice.`), { code: 400 });
-  if (vid && !vid.startsWith('voicebox:') && !VOICES[vid]) throw Object.assign(new Error(`There is no voice "${vid}".`), { code: 400 });
+  if (vid && !vid.startsWith('voicebox:') && !vid.startsWith('voicestudio:') && !VOICES[vid]) throw Object.assign(new Error(`There is no voice "${vid}".`), { code: 400 });
   if (vid && VOICES[vid]?.lang && VOICES[vid].lang !== lang) throw Object.assign(new Error(`"${vid}" speaks ${languageName(VOICES[vid].lang)}, not ${langName}.`), { code: 400 });
   const voices = (scene.audio || []).filter((a) => a.role === 'voice' && scriptOf(a));
   if (voices.length && !vid) throw Object.assign(new Error(`The kit has no free voice for ${langName}. Give a Voicebox voice (voicebox:<profile>) if it speaks ${langName}.`), { code: 400 });
@@ -135,7 +135,7 @@ export async function translateProject({ project, to, voice, name, onStep = () =
 
   // New voice-overs (kept in memory until all are made: a failure leaves no half-made project behind).
   const files = [];
-  if (vid && !vid.startsWith('voicebox:')) await ensureVoice(vid, (s) => onStep(`Installing the ${langName} voice: ${s}`));
+  if (vid && !vid.startsWith('voicebox:') && !vid.startsWith('voicestudio:')) await ensureVoice(vid, (s) => onStep(`Installing the ${langName} voice: ${s}`));
   const before = new Map(voices.map((c) => [c.id, { start: c.start, end: c.start + clipLength(c) }]));
   for (let i = 0; i < voices.length; i++) {
     const clip = voices[i];

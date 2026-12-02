@@ -10,7 +10,8 @@
 // Jobs run one at a time in the background; the Studio polls for progress and downloads the file.
 import { ffmpegNeeded } from './studio-ffmpeg.mjs';
 import { spawn, spawnSync } from 'node:child_process';
-import { createReadStream, mkdirSync, renameSync, statSync, existsSync, readdirSync, unlinkSync, writeFileSync, rmSync } from 'node:fs';
+import { createReadStream, mkdirSync, readFileSync, renameSync, statSync, existsSync, readdirSync, unlinkSync, writeFileSync, rmSync } from 'node:fs';
+import { projectFile } from './studio-workspace.mjs';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { availableParallelism, tmpdir } from 'node:os';
@@ -18,9 +19,13 @@ import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 
 const OUT = join(process.env.CAPTURE_OUT || join(process.cwd(), 'capture-out'), 'studio-renders');
-// The longest scene the format allows (600 s), at the highest frame rate (60 fps): a scene is never cut short. A longer
-// video is made of chapters, rendered one by one and joined (studio-join.mjs, `studio-cli join`).
-const MAX_SECONDS = 600;
+// The longest scene the format allows (3,600 s since player 0.0.76 / Studio 0.1.77; it was 600), at the
+// highest frame rate (60 fps): a scene is never cut short. A longer video is still usually made of
+// chapters, rendered one by one and joined (studio-join.mjs, `studio-cli join`), because a failure then
+// costs one chapter instead of the whole film — but the length no longer forces it.
+// Keep this in step with MAX_SCENE_SECONDS in the player's types.ts: when they disagree, the Studio
+// accepts a scene it then refuses to render, which is what happened at 13 minutes.
+const MAX_SECONDS = 3600;
 const MAX_FRAMES = MAX_SECONDS * 60;
 const jobs = new Map();
 let queue = Promise.resolve();
@@ -118,7 +123,11 @@ async function videoProxies(scene, ffmpeg, job) {
     if (l.layers) walk(l.layers);
     if (l.item) walk([l.item]);
     // MP4 only: a WebM or MOV may carry transparency, which an H.264 copy would lose.
-    if (l.type === 'video' && typeof l.src === 'string' && (/^https?:/.test(l.src) ? /\.(mp4|m4v)(\?|$)/i.test(l.src) : /^data:video\/mp4/.test(l.src))) vids.push(l);
+    const mp4 = (v) => typeof v === 'string' && (/^https?:/.test(v) ? /\.(mp4|m4v)(\?|$)/i.test(v) : /^data:video\/mp4/.test(v));
+    if (l.type === 'video' && mp4(l.src)) vids.push({ get src() { return l.src; }, set src(v) { l.src = v; } });
+    // A 3D device's screen recording is seeked frame by frame too (a phone or laptop playing an app): before, it was
+    // left out, and a screencast with a keyframe every 8 s decoded up to 250 frames for every frame of the render.
+    if (l.type === 'model' && l.model && mp4(l.model.screen)) vids.push({ get src() { return l.model.screen; }, set src(v) { l.model.screen = v; } });
   });
   walk(copy.layers);
   if (!vids.length) return none;
@@ -198,7 +207,7 @@ export function startRender(input) {
   // Motion blur: sub-frames per frame (2-16), or off.
   const blur = input.blur === true ? 8 : clampInt(input.blur, 0, 16, 0);
   if (+scene.duration > MAX_SECONDS) {
-    const e = new Error(`This scene is ${Math.round(+scene.duration)} seconds long; one scene can be at most ${MAX_SECONDS} (10 minutes). Split it into chapters, render each, then join them (studio-cli join).`);
+    const e = new Error(`This scene is ${Math.round(+scene.duration)} seconds long; one scene can be at most ${MAX_SECONDS} (${Math.round(MAX_SECONDS / 60)} minutes). Split it into chapters, render each, then join them (studio-cli join).`);
     e.code = 400; throw e;
   }
   const duration = Math.max(0.1, +scene.duration || 1);
@@ -222,7 +231,34 @@ export const jobFile = (id) => { const j = jobs.get(id); return j && j.state ===
 export const jobCover = (id) => { const j = jobs.get(id); return j && j.coverFile && existsSync(j.coverFile) ? j.coverFile : null; };
 export function cancelRender(id) { const j = jobs.get(id); if (j) j.cancel = true; return !!j; }
 
+/*
+ * Files the player FETCHES (a 3D model, a Lottie or Rive file, a flow's JSON) from a workspace project, given as this
+ * kit's own address (the Studio sends a project's files that way). The kit hands project files only to the Kinetic
+ * Scenes website, and the render's page is not it, so the fetch was refused (403) and a 3D layer was silently left out
+ * of the video (pictures and footage load as plain media and were never affected). The renderer is the kit: it reads
+ * them from the project's folder and writes them into the page as data addresses instead.
+ */
+const KIT_FILE = /^https?:\/\/(?:127\.0\.0\.1|localhost):87(?:87|89)\/studio\/workspace\/([^/]+)\/file\/(.+?\.(glb|gltf|json|lottie|riv))(?:[?#].*)?$/i;
+const FETCHED = { glb: 'model/gltf-binary', gltf: 'model/gltf+json', json: 'application/json', lottie: 'application/zip', riv: 'application/octet-stream' };
+export function inlineKitFiles(scene) {
+  const walk = (v) => {
+    if (typeof v === 'string') {
+      const m = KIT_FILE.exec(v);
+      if (!m) return v;
+      try {
+        const file = projectFile(decodeURIComponent(m[1]), m[2].split('/').map(decodeURIComponent).join('/'));
+        return `data:${FETCHED[m[3].toLowerCase()]};base64,${readFileSync(file).toString('base64')}`;
+      } catch { return v; }
+    }
+    if (Array.isArray(v)) return v.map(walk);
+    if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)]));
+    return v;
+  };
+  return { ...scene, layers: walk(scene.layers) };
+}
+
 export function pageHtml(scene, playerBase, opts = {}) {
+  scene = inlineKitFiles(scene);
   // The stage fills the window exactly; the scene's own trigger is ignored (the render seeks it).
   const s = { ...scene, stage: { ...scene.stage, heightMode: 'fill', heightOffset: 0 }, playback: { ...scene.playback, trigger: 'manual' } };
   const json = JSON.stringify(s).replace(/</g, '\\u003c');
@@ -367,7 +403,9 @@ export async function mixSound(scene, playerBase, out) {
     if (!(await page.evaluate(() => !!window.UnysonPlusScene))) throw new Error(`The scene player did not load from ${playerBase}.`);
     const mix = await audioMix(scene, tmp, 0, page);
     if (!mix) return false;
-    const seconds = Math.max(0.1, Math.min(600, +scene.duration || 1));
+    // MAX_SECONDS, not a second hardcoded 600: this clamps the AUDIO track, so a film longer than the
+    // old limit would have rendered with its sound cut off at ten minutes and no warning.
+    const seconds = Math.max(0.1, Math.min(MAX_SECONDS, +scene.duration || 1));
     await new Promise((ok, bad) => {
       const p = spawn(ffmpeg, ['-y', '-loglevel', 'error', ...mix.inputs, '-filter_complex', mix.filter, '-map', '[aout]', '-t', String(seconds), '-c:a', 'libmp3lame', '-b:a', '128k', out], { windowsHide: true, stdio: ['ignore', 'ignore', 'pipe'] });
       let err = '';
@@ -401,6 +439,23 @@ function footageSound(scene) {
   return out;
 }
 
+/**
+ * Puts the scene's page in a tab and waits until the player has mounted it. The player script comes from the
+ * Kinetic Scenes site; when that load fails for a moment the page has no player ("UnysonPlusScene is not defined":
+ * three rows of a spreadsheet batch failed this way in a row, 2026-11-28, and passed when run again), so a missing
+ * player is tried twice more after a short pause. Any other error is the scene's own and is reported at once.
+ */
+async function openScenePage(page, html) {
+  for (let attempt = 1; ; attempt++) {
+    await page.setContent(html, { waitUntil: 'load', timeout: 60000 });
+    await page.waitForFunction(() => window.__ready || window.__error, null, { timeout: 60000 });
+    const err = await page.evaluate(() => window.__error);
+    if (!err) return;
+    if (/UnysonPlusScene is not defined/.test(err) && attempt < 3) { await new Promise((r) => setTimeout(r, 1500 * attempt)); continue; }
+    throw new Error(/UnysonPlusScene is not defined/.test(err) ? 'The scene player did not load from the Kinetic Scenes site (tried 3 times): check the internet connection and render again.' : `The scene could not be played: ${err}`);
+  }
+}
+
 async function run(job, scene, playerBase) {
   const ffmpeg = await findFfmpeg();
   if (!ffmpeg) { job.state = 'error'; job.error = ffmpegNeeded('Video export'); job.needs = 'ffmpeg'; return; }
@@ -418,11 +473,11 @@ async function run(job, scene, playerBase) {
     browser = launched.browser;
     job.gpu = launched.gpu; // the card drawing the frames, or null (software)
     const page = await browser.newPage({ viewport: { width: job.width, height: job.height }, deviceScaleFactor: 1 });
-    await page.setContent(pageHtml(shown, playerBase, { transparent: job.transparent, composite: job.composite }), { waitUntil: 'load', timeout: 60000 });
-    await page.waitForFunction(() => window.__ready || window.__error, null, { timeout: 60000 });
-    const err = await page.evaluate(() => window.__error);
-    if (err) throw new Error(`The scene could not be played: ${err}`);
-    const missing = await page.evaluate(() => window.__missing || []);
+    // A layer the player could not build (a 3D model that would not load) is otherwise left out without a word.
+    const unbuilt = [];
+    page.on('console', (m) => { const t = m.text(); const k = /layer "([^"]+)" could not be built: (.{0,160})/.exec(t); if (k) unbuilt.push(`layer "${k[1]}" (${k[2]})`); });
+    await openScenePage(page, pageHtml(shown, playerBase, { transparent: job.transparent, composite: job.composite }));
+    const missing = [...(await page.evaluate(() => window.__missing || [])), ...unbuilt];
     if (missing.length) {
       job.warnings = missing;
       console.warn('[studio-render] rendering without:', missing.join(', '));
@@ -456,6 +511,10 @@ async function run(job, scene, playerBase) {
       enc.on('error', reject);
       enc.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg stopped (${code}): ${encErr.trim().slice(-300)}`))));
     });
+    // A render stopped part-way (Stop, or a frame that failed) leaves here before awaiting this, and closing ffmpeg
+    // then rejects it with nobody listening: Node treated that as fatal and took the whole kit down (Stop in Videos
+    // from a spreadsheet, 2026-11-28). Marked handled; the normal path still awaits it and gets its error.
+    finished.catch(() => {});
 
     // More tabs with the same scene: frame f is taken by tab f % n, each tab moving forward through its own frames.
     const pages = [page];
@@ -465,8 +524,7 @@ async function run(job, scene, playerBase) {
       const b = (await launchRenderer()).browser;
       extra.push(b);
       const p = await b.newPage({ viewport: { width: job.width, height: job.height }, deviceScaleFactor: 1 });
-      await p.setContent(pageHtml(shown, playerBase, { transparent: job.transparent, composite: job.composite }), { waitUntil: 'load', timeout: 60000 });
-      await p.waitForFunction(() => window.__ready || window.__error, null, { timeout: 60000 });
+      await openScenePage(p, pageHtml(shown, playerBase, { transparent: job.transparent, composite: job.composite }));
       pages.push(p);
     }
     job.workers = pages.length;
@@ -490,8 +548,14 @@ async function run(job, scene, playerBase) {
       if (job.cancel) throw new Error('Cancelled.');
       while (scheduled < shots && scheduled < f + AHEAD) {
         const w = scheduled % pages.length, k = scheduled;
-        chains[w] = chains[w].then(() => shoot(pages[w], k));
-        pending.set(k, chains[w]);
+        const shot = chains[w].then(() => shoot(pages[w], k));
+        // Frames are taken ahead in several tabs. When one fails (the graphics card out of memory: "Unable to capture
+        // screenshot"), the render stops at the frame it awaits, and the frames queued after it reject with nobody
+        // listening: Node treats that as fatal, and it took the whole kit down (2026-11-27). Each is marked handled
+        // here; the awaited one still throws, so the render ends with its error and the kit keeps running.
+        shot.catch(() => {});
+        chains[w] = shot;
+        pending.set(k, shot);
         scheduled++;
       }
       const jpg = await pending.get(f);

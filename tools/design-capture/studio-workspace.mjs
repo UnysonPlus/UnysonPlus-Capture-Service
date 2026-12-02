@@ -296,6 +296,8 @@ export function sceneIntoProject(sceneFile, name) {
   const walk = (list) => (list || []).forEach((l) => {
     if (local(l.src)) l.src = map(l.src);
     if (l.model && local(l.model.src)) l.model.src = map(l.model.src);
+    // A 3D device's screen (a picture or a screen recording) is a file too.
+    if (l.model && local(l.model.screen)) l.model.screen = map(l.model.screen);
     // A mascot's pose pictures.
     for (const p of l.poses || []) if (local(p.src)) p.src = map(p.src);
     for (const k of Object.keys(l.mouths || {})) if (local(l.mouths[k])) l.mouths[k] = map(l.mouths[k]);

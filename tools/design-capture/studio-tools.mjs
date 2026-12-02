@@ -54,6 +54,8 @@ async function withLocalMedia(scene, fn) {
   const walk = (list) => (list || []).forEach((l) => {
     if (local(l.src)) l.src = map(l.src);
     if (l.model && local(l.model.src)) l.model.src = map(l.model.src);
+    // A 3D device's screen (a picture or a screen recording) is a file too.
+    if (l.model && local(l.model.screen)) l.model.screen = map(l.model.screen);
     // A mascot's pose pictures.
     for (const p of l.poses || []) if (local(p.src)) p.src = map(p.src);
     for (const k of Object.keys(l.mouths || {})) if (local(l.mouths[k])) l.mouths[k] = map(l.mouths[k]);
@@ -89,6 +91,7 @@ async function withLocalMedia(scene, fn) {
   const fix = (list) => (list || []).forEach((l) => {
     if (typeof l.src === 'string' && files.has(l.src)) l.src = origin + l.src;
     if (l.model && files.has(l.model.src)) l.model.src = origin + l.model.src;
+    if (l.model && files.has(l.model.screen)) l.model.screen = origin + l.model.screen;
     for (const p of l.poses || []) if (files.has(p.src)) p.src = origin + p.src;
     for (const k of Object.keys(l.mouths || {})) if (files.has(l.mouths[k])) l.mouths[k] = origin + l.mouths[k];
     for (const k of l.clips || []) if (k.params && files.has(k.params.src)) k.params.src = origin + k.params.src;
@@ -183,7 +186,23 @@ export async function mixSceneSound(scene, out, opts = {}) {
   const { mixSound } = await import('./studio-render.mjs');
   return withLocalMedia(scene, async (sc) => mixSound(sc, await playerBase(opts.player), out));
 }
+/**
+ * The video size for a scene when none is asked for: its first shape at 1080p (9:16 → 1080x1920, 1:1 → 1080x1080,
+ * 4:5 → 1080x1350, 16:9 → 1920x1080). Without this a vertical scene rendered with no size came out 1920x1080.
+ */
+export function defaultVideoSize(scene) {
+  const a = scene?.stage?.breakpoints?.[0]?.aspect;
+  const r = Array.isArray(a) && a[0] > 0 && a[1] > 0 ? a[0] / a[1] : 16 / 9;
+  const even = (n) => Math.round(n / 2) * 2;
+  return r >= 1 ? { width: even(1080 * r), height: 1080 } : { width: 1080, height: even(1080 / r) };
+}
 async function renderLocal(scene, opts) {
+  if (!opts.width || !opts.height) {
+    const d = defaultVideoSize(scene);
+    if (opts.width && !opts.height) opts = { ...opts, height: Math.round((opts.width * d.height) / d.width / 2) * 2 };
+    else if (opts.height && !opts.width) opts = { ...opts, width: Math.round((opts.height * d.width) / d.height / 2) * 2 };
+    else opts = { ...opts, ...d };
+  }
   const job = startRender({ scene, playerBase: await playerBase(opts.player), width: opts.width, height: opts.height, fps: opts.fps, format: opts.format, transparent: opts.transparent, composite: opts.composite, cover: opts.cover, blur: opts.blur });
   for (;;) {
     await sleep(700);
@@ -360,6 +379,32 @@ export async function sceneGuide(topic = 'workflow') {
 }
 
 /** Silent stretches in a sound file (ffmpeg silencedetect): [{ start, end }]. */
+/**
+ * The loudness (dB) of a sound's last `seconds` before any trailing digital silence (an encoder pads the end with
+ * zeros). A spoken line ends in near-silence (-45 dB and lower); a take still at speaking loudness there was cut off
+ * mid-word by the voice app.
+ */
+function endLoudness(file, seconds = 0.06) {
+  return new Promise((ok) => {
+    const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', file, '-ac', '1', '-ar', '16000', '-f', 'f32le', 'pipe:1'], { windowsHide: true });
+    const parts = [];
+    p.stdout.on('data', (d) => parts.push(d));
+    p.on('error', () => ok(null));
+    p.on('exit', () => {
+      const buf = Buffer.concat(parts);
+      const x = new Float32Array(buf.buffer, buf.byteOffset, Math.floor(buf.length / 4));
+      let end = x.length;
+      while (end > 0 && Math.abs(x[end - 1]) < 1e-4) end--;
+      const n = Math.round(16000 * seconds);
+      if (end < n) return ok(null);
+      let sum = 0;
+      for (let k = end - n; k < end; k++) sum += x[k] * x[k];
+      const rms = Math.sqrt(sum / n);
+      ok(rms > 0 ? +(20 * Math.log10(rms)).toFixed(1) : -120);
+    });
+  });
+}
+
 function silences(file, { db = -38, min = 0.25 } = {}) {
   return new Promise((ok) => {
     const p = spawn('ffmpeg', ['-hide_banner', '-nostats', '-i', file, '-af', `silencedetect=n=${db}dB:d=${min}`, '-f', 'null', '-'], { windowsHide: true });
@@ -417,7 +462,13 @@ export async function voiceCheck(file, script, { maxGap = 0.4, language } = {}) 
   const { words } = await transcribeFile(file, { language });
   const norm = (x) => String(x).toLowerCase().replace(/\+/g, 'plus').replace(/[^\p{L}\p{N}'%]+/gu, '');
   // Script tokens, each knowing whether punctuation follows it (a pause there is natural).
-  const tokens = String(script).split(/\s+/).filter(Boolean).map((raw) => ({ w: norm(raw), stop: /[.,;:!?…—–-]["')\]]*$/.test(raw) })).filter((t) => t.w);
+  let sentenceStart = true, opener = '';
+  const tokens = String(script).split(/\s+/).filter(Boolean).map((raw) => {
+    if (sentenceStart) opener = norm(raw);
+    const q = /\?["')\]]*$/.test(raw);
+    sentenceStart = /[.!?…]["')\]]*$/.test(raw);
+    return { w: norm(raw), stop: /[.,;:!?…—–-]["')\]]*$/.test(raw), q, opener };
+  }).filter((t) => t.w);
   const heard = words.map((w) => ({ ...w, n: norm(w.w) })).filter((w) => w.n);
   const problems = [];
   // Line the words up in order. Heard words that join into one script word ("Unison Plus" = "Unisonplus") count as
@@ -448,22 +499,36 @@ export async function voiceCheck(file, script, { maxGap = 0.4, language } = {}) 
     const q = quiet.find((x) => x.start >= a.t0 && x.start < b.t0 + 0.05);
     if (q) problems.push({ kind: 'pause', t: q.start, text: `${(q.end - q.start).toFixed(2)} s pause between "${a.said}" and "${b.said}" (no punctuation there): sounds machine-made` });
   }
-  // A line written as a question should sound like one.
-  let intonation = null;
-  if (/\?["')\]]*\s*$/.test(String(script)) && words.length) {
-    const lastWord = words[words.length - 1];
-    intonation = await endPitch(file, lastWord.t + lastWord.d);
-    // A yes/no question should rise at the end; the pitch decides. A What / Why / How / When / Where / Who / Which
-    // question falls when said well, so its pitch proves nothing either way and it is not flagged (it used to be judged
-    // by the transcript's "?", which flagged well-said wh-questions whenever the recogniser left the "?" off). The
-    // recogniser adds "?" to anything worded like a question, however flatly said, so it only counts when the pitch of
-    // a yes/no question could not be read. A measured rise is evidence, not proof: see docs/making-videos.md.
-    const heardQuestion = /\?["')\]]*$/.test(lastWord.w);
-    const falls = /^\W*((so|and|but|then)\s+)?(what|why|how|when|where|who|which)\b/i.test(String(script).split(/[.!?]\s+/).pop());
-    if (!falls && (intonation.change === null ? !heardQuestion : !intonation.rises)) problems.push({ kind: 'question', t: lastWord.t, text: `written as a question but sounds like a statement (the pitch ${intonation.change === null ? 'could not be read' : `moves ${intonation.change > 0 ? '+' : ''}${intonation.change}% at the end`}, and the transcript ends "${lastWord.w}")` });
+  // A take that stops mid-word: the voice app sometimes cuts the last word short (heard 2026-11-27: "for free" ended
+  // at full loudness, cut in the middle of "free"). The recogniser still hears the word, so only the sound tells.
+  const tail = await endLoudness(file);
+  if (tail !== null && tail > -30) problems.push({ kind: 'cut', t: words.length ? words[words.length - 1].t : 0, text: `the take stops mid-sound (the last moment is still at ${tail} dB): the end is cut off, make it again` });
+  // Every question in the line should sound like one, wherever it sits ("Built your site with an AI tool? The Site
+  // Converter…" was never checked when only a line ENDING in "?" was, and it was said as a statement, 2026-11-30).
+  // A yes/no question should rise at its end; the pitch over its last words decides. A What / Why / How / When / Where /
+  // Who / Which question falls when said well, so its pitch proves nothing and it is not flagged; nor is a bare noun
+  // question in a list ("Settings pages? Layouts?"), which falls too. A measured rise is evidence, not proof: see
+  // docs/making-videos.md.
+  const questions = [];
+  for (let k = 0; k < at.length; k++) {
+    const a = at[k];
+    if (!a.tok.q) continue;
+    const next = at[k + 1];
+    const end = a.t1, room = next ? Math.max(0.02, Math.min(0.2, next.t0 - end)) : 0.2;
+    const pitch = await endPitch(file, end, { after: room });
+    const wh = /^(so|and|but|then)?(what|why|how|when|where|who|which)$/.test(a.tok.opener) || /^(what|why|how|when|where|who|which)/.test(a.tok.opener);
+    const yesNo = /^(is|are|was|were|do|does|did|have|has|had|can|could|will|would|should|shall|may|might|am|isnt|arent|dont|doesnt|didnt|havent|hasnt|cant|wont|wouldnt|shouldnt|built|made|want|need|ready|tired|still|got|ever)$/.test(a.tok.opener);
+    const kind = wh ? 'wh' : yesNo ? 'yes/no' : 'other';
+    questions.push({ t: a.t0, word: a.said, kind, change: pitch.change, rises: pitch.rises });
+    if (kind === 'wh') continue;
+    if (kind === 'other' && pitch.change !== null && pitch.change > -8) continue; // a listed noun question that holds level is fine
+    if (pitch.change === null ? !/\?["')\]]*$/.test(heard.find((h) => h.t === a.t0)?.w || '') : !pitch.rises) {
+      problems.push({ kind: 'question', t: a.t0, text: `"…${a.said}?" is written as a question but sounds like a statement (the pitch ${pitch.change === null ? 'could not be read' : `moves ${pitch.change > 0 ? '+' : ''}${pitch.change}% at its end; a question should rise`}): say it again, or word it so it rises ("Have you…", "Is it…")` });
+    }
   }
+  const intonation = questions.length ? questions[questions.length - 1] : null;
   const inner = quiet.filter((q) => at.length && q.start > at[0].t0 && q.end < at[at.length - 1].t1);
-  return { ok: !problems.length, problems: problems.sort((x, y) => x.t - y.t), heard: words.map((w) => w.w).join(' '), longestGap: inner.length ? Math.max(...inner.map((q) => q.end - q.start)) : 0, intonation };
+  return { ok: !problems.length, problems: problems.sort((x, y) => x.t - y.t), heard: words.map((w) => w.w).join(' '), longestGap: inner.length ? Math.max(...inner.map((q) => q.end - q.start)) : 0, intonation, questions };
 }
 
 /**
@@ -504,10 +569,10 @@ export async function voiceReview(spec, { kit = 'http://127.0.0.1:8787', onStep 
  * How the pitch moves at the end of a spoken line: the last quarter second of voice against the half second before it.
  * A question usually rises (rises: 6% or more). `change` is null when too little of the end is voiced to tell.
  */
-export async function endPitch(file, end) {
+export async function endPitch(file, end, { after = 0.2 } = {}) {
   const rate = 16000;
   const pcm = await new Promise((ok, bad) => {
-    const p = spawn(process.env.FFMPEG || 'ffmpeg', ['-v', 'error', '-ss', String(Math.max(0, end - 1.2)), '-t', '1.4', '-i', file, '-ac', '1', '-ar', String(rate), '-f', 'f32le', '-']);
+    const p = spawn(process.env.FFMPEG || 'ffmpeg', ['-v', 'error', '-ss', String(Math.max(0, end - 1.2)), '-t', String(Math.min(end, 1.2) + after), '-i', file, '-ac', '1', '-ar', String(rate), '-f', 'f32le', '-']);
     const parts = [];
     p.stdout.on('data', (d) => parts.push(d));
     p.on('error', bad);

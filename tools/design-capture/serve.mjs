@@ -1095,13 +1095,24 @@ const __handler = (req, res) => {
   }
 
   // Kinetic Scenes' "Make one like this" (studio-likethis.mjs): a video the person likes, worked out into a brief.
-  //   POST /studio/like-this             { src (video data: URL), seconds? } → { brief, context, summary, duration }
+  //   POST /studio/like-this             { src (video data: URL) | url (a link), seconds? } → { brief, context, summary, duration }
+  // A link is fetched to a temporary folder (a direct video, or a video page through yt-dlp when the person has it),
+  // its captions read first, studied and deleted.
   if (u.pathname === '/studio/like-this') {
     if (!studioOriginAllowed(req.headers.origin || '')) { json(res, 403, { error: 'Only Unyson+ Kinetic Scenes may use this.' }); return; }
     if (req.method !== 'POST') { json(res, 405, { error: 'POST only.' }); return; }
     (async () => {
       const b = await readJson(req, 600 * 1024 * 1024);
-      if (typeof b.src !== 'string' || !/^data:video\//.test(b.src)) return json(res, 400, { error: 'Send the video (a data: URL).' });
+      if (typeof b.url === 'string' && b.url.trim()) {
+        const watch = await import('./studio-watch.mjs');
+        const got = await watch.fetchVideo(b.url.trim());
+        try {
+          const r = await (await import('./studio-likethis.mjs')).likeThis({ file: got.file, seconds: Number(b.seconds) || undefined });
+          const words = got.captions.length ? `\n\nIts words (from its captions): ${got.captions.map((c) => c.text).join(' ').slice(0, 4000)}` : '';
+          return json(res, 200, { ok: true, brief: r.brief, context: r.context + words, summary: r.summary, duration: r.duration });
+        } finally { got.cleanup(); }
+      }
+      if (typeof b.src !== 'string' || !/^data:video\//.test(b.src)) return json(res, 400, { error: 'Send the video (a data: URL) or a link (url).' });
       const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
       const { tmpdir } = await import('node:os');
       const d = mkdtempSync(join(tmpdir(), 'upw-likein-'));

@@ -146,17 +146,74 @@ async function speakOne(profileId, text, opts) {
   return Buffer.from(await (await vb(`/audio/${gen.id}`, {}, 60000)).arrayBuffer());
 }
 
+
+/* ------------------------------------------------------------------ VoiceStudio */
+
+/**
+ * VoiceStudio (an app the person runs themselves, voicestudio.sh): their cloned voices through its local, OpenAI-style
+ * speech API. Unlike Voicebox the kit does not open or close it; it only uses it while it is running. A line takes
+ * about a minute on a mid-range graphics card (the first after it starts, longer, while its model loads).
+ */
+const VOICESTUDIO_DEFAULT = 'http://127.0.0.1:3900';
+const voicestudioUrl = () => (localUrl(readSettings().voicestudio?.url || process.env.VOICESTUDIO_URL || VOICESTUDIO_DEFAULT) || VOICESTUDIO_DEFAULT);
+async function vs(path, init = {}, ms = 5000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(`${voicestudioUrl()}${path}`, { ...init, signal: ctl.signal });
+    if (!r.ok) throw new Error(`VoiceStudio answered ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    return r;
+  } finally { clearTimeout(timer); }
+}
+
+export async function voicestudioStatus() {
+  try {
+    const health = await (await vs('/health', {}, 3000)).json();
+    const list = await (await vs('/profiles', {}, 5000)).json();
+    const profiles = (Array.isArray(list) ? list : list.profiles ?? []).map((p) => ({ id: p.id, name: p.name, language: p.language || 'Auto', kind: p.kind || null }));
+    return { connected: true, url: voicestudioUrl(), engine: health.engine || null, device: health.device || null, profiles };
+  } catch {
+    return { connected: false, url: voicestudioUrl(), profiles: [] };
+  }
+}
+
+/** A VoiceStudio voice by its profile id or its name ("Jon"); null when there is none. */
+export async function voicestudioProfile(ref) {
+  const st = await voicestudioStatus();
+  if (!st.connected) throw Object.assign(new Error(`VoiceStudio is not running at ${st.url}: open the VoiceStudio app first.`), { code: 400 });
+  const r = String(ref).trim().toLowerCase();
+  return st.profiles.find((p) => p.id.toLowerCase() === r) || st.profiles.find((p) => p.name.toLowerCase() === r) || null;
+}
+
+/** Speaks one line in a VoiceStudio voice and returns the WAV. */
+export async function voicestudioSpeak(ref, text, opts = {}) {
+  const profile = await voicestudioProfile(ref);
+  if (!profile) throw Object.assign(new Error(`VoiceStudio has no voice "${ref}". Its voices: ${(await voicestudioStatus()).profiles.map((p) => p.name).join(', ') || 'none'}.`), { code: 400 });
+  await claimGpu('VoiceStudio');
+  const started = Date.now();
+  const tick = setInterval(() => opts.onWait?.(Math.round((Date.now() - started) / 1000)), 1500);
+  try {
+    // seed: a different take of the same words (the same words and seed give the same audio); instruct: a delivery
+    // note ("ask it as a question"); denoise: VoiceStudio's own noise clean-up of the take. All optional.
+    const body = { input: text, voice: profile.id, response_format: 'wav', ...(opts.language && opts.language !== 'en' ? { language: opts.language } : {}),
+      ...(Number.isInteger(opts.seed) ? { seed: opts.seed } : {}), ...(opts.instruct ? { instruct: String(opts.instruct) } : {}), ...(opts.denoise !== undefined ? { denoise: !!opts.denoise } : {}) };
+    const r = await vs('/v1/audio/speech', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, 15 * 60e3);
+    return Buffer.from(await r.arrayBuffer());
+  } finally { clearInterval(tick); }
+}
+
 /* ------------------------------------------------------------------ the list */
 
 /** Every add-on with its state, for the Studio's Add-ons panel. */
 export async function listAddons() {
   const settings = readSettings();
-  const [voicebox, transcribe, voice, separate, ace] = await Promise.all([
+  const [voicebox, transcribe, voice, separate, ace, voicestudio] = await Promise.all([
     voiceboxStatus(),
     import('./studio-transcribe.mjs').then((m) => m.transcribeStatus()).catch(() => null),
     import('./studio-voice.mjs').then((m) => m.voiceStatus()).catch(() => null),
     import('./studio-separate.mjs').then((m) => m.separateStatus()).catch(() => null),
     import('./studio-music.mjs').then((m) => m.aceStatus(settings['ace-step']?.path)).catch(() => null),
+    voicestudioStatus(),
   ]);
   return [
     {
@@ -168,6 +225,13 @@ export async function listAddons() {
       location: { kind: 'url', value: voicebox.url, default: VOICEBOX_DEFAULT }, profiles: voicebox.profiles,
       app: { kind: 'path', value: settings.voicebox?.app || '', placeholder: 'C:\\Program Files\\Voicebox\\Voicebox.exe', hint: 'Where the Voicebox program is, so the kit can open it when a voice-over needs it.' },
       link: 'https://github.com/jamiepine/voicebox',
+    },
+    {
+      id: 'voicestudio', kind: 'connector', name: 'VoiceStudio', state: voicestudio.connected ? 'connected' : 'not-found',
+      what: 'Voice-overs in your own cloned voice from VoiceStudio, an app you run yourself. Use a voice as voicestudio:<name>, for example voicestudio:Jon.',
+      detail: voicestudio.connected ? `${voicestudio.profiles.length} voice${voicestudio.profiles.length === 1 ? '' : 's'} (${voicestudio.profiles.map((p) => p.name).join(', ')}) at ${voicestudio.url}${voicestudio.engine ? `, ${voicestudio.engine}` : ''}${voicestudio.device ? ` on ${voicestudio.device}` : ''}. About a minute a line on a mid-range graphics card.`
+        : `Not running at ${voicestudio.url}. Open the VoiceStudio app; the kit uses it while it runs (it does not open or close it).`,
+      profiles: voicestudio.profiles, link: 'https://voicestudio.sh/',
     },
     {
       id: 'ace-step', kind: 'connector', name: 'ACE-Step music',

@@ -15,7 +15,7 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startTranscribe, transcribeJob, transcribeStatus } from './studio-transcribe.mjs';
-import { voiceboxSpeak, voiceboxStatus } from './studio-addons.mjs';
+import { voiceboxSpeak, voiceboxStatus, voicestudioSpeak, voicestudioStatus } from './studio-addons.mjs';
 import { KOKORO_MB, KOKORO_VOICES, installKokoro, kokoroInstalled, kokoroSpeak } from './studio-kokoro.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -102,6 +102,8 @@ export async function voiceStatus() {
     transcription: t.program && Object.values(t.models).some((m) => m.installed),
     // Voicebox (an add-on): the person's own voices, when the app is open.
     voicebox: await voiceboxStatus(),
+    // VoiceStudio (an app the person runs): their cloned voices, while it is open.
+    voicestudio: await voicestudioStatus(),
     ffmpeg: t.ffmpeg,
     install: install ? { ...install } : null,
   };
@@ -285,13 +287,16 @@ export function startVoice(body = {}) {
   if (!lines.length) throw Object.assign(new Error('Give the script (lines).'), { code: 400 });
   // "voicebox:<profile id>" speaks in one of the person's Voicebox voices; otherwise a built-in Piper voice.
   const voicebox = typeof body.voice === 'string' && body.voice.startsWith('voicebox:') ? body.voice.slice(9) : null;
-  const kokoro = !voicebox && KOKORO_VOICES[body.voice] ? body.voice : null;
-  const id = voicebox ? body.voice : kokoro || (VOICES[body.voice] ? body.voice : Object.keys(VOICES).find(hasVoice) || 'en_US-lessac-medium');
+  // "voicestudio:<name or profile id>" speaks in one of the person's VoiceStudio voices (the app must be open).
+  const voicestudio = typeof body.voice === 'string' && body.voice.startsWith('voicestudio:') ? body.voice.slice(12) : null;
+  const outside = voicebox || voicestudio;
+  const kokoro = !outside && KOKORO_VOICES[body.voice] ? body.voice : null;
+  const id = outside ? body.voice : kokoro || (VOICES[body.voice] ? body.voice : Object.keys(VOICES).find(hasVoice) || 'en_US-lessac-medium');
   if (kokoro && !kokoroInstalled(voicesDir())) throw Object.assign(new Error('Install the Kokoro voices first.'), { code: 400 });
-  if (!voicebox && !kokoro && (!program() || !hasVoice(id))) throw Object.assign(new Error('Install the voice first.'), { code: 400 });
+  if (!outside && !kokoro && (!program() || !hasVoice(id))) throw Object.assign(new Error('Install the voice first.'), { code: 400 });
   // The language spoken: given (Voicebox can speak several), else the Piper voice's own, else English. It is also the
   // language the words are timed in.
-  const language = typeof body.language === 'string' && /^[a-z]{2}$/.test(body.language) ? body.language : voicebox ? 'en' : voiceLanguage(id);
+  const language = typeof body.language === 'string' && /^[a-z]{2}$/.test(body.language) ? body.language : outside ? 'en' : voiceLanguage(id);
   if (kokoro && language !== 'en') throw Object.assign(new Error('The Kokoro voices speak English only: pick a voice for this language.'), { code: 400 });
   if (voicebox && !VOICEBOX_LANGUAGES.includes(language)) throw Object.assign(new Error(`Voicebox voices do not speak "${language}": pick a free voice for it.`), { code: 400 });
   const gap = Math.max(0.1, Math.min(2, Number(body.gap) || 0.4));
@@ -309,10 +314,15 @@ export function startVoice(body = {}) {
       const files = [];
       for (let i = 0; i < lines.length; i++) {
         job.step = `Speaking line ${i + 1} of ${lines.length}`;
-        const key = createHash('sha1').update(`${id}|${voicebox ? '' : pace}|${language === 'en' ? '' : language}|${lines[i]}`).digest('hex').slice(0, 16);
+        const key = createHash('sha1').update(`${id}|${outside ? '' : pace}|${language === 'en' ? '' : language}|${lines[i]}`).digest('hex').slice(0, 16);
         const wav = join(cache, `${key}.wav`);
         if (!existsSync(wav)) {
-          if (voicebox) {
+          if (voicestudio) {
+            // VoiceStudio's WAV (48 kHz), brought to the same format as the other lines.
+            const raw = join(dir, `line${i}.wav`);
+            writeFileSync(raw, await voicestudioSpeak(voicestudio, lines[i], { language, onWait: (s) => { job.step = `Speaking line ${i + 1} of ${lines.length} in VoiceStudio (${s} s)`; } }));
+            await run(process.env.FFMPEG || 'ffmpeg', ['-y', '-loglevel', 'error', '-i', raw, '-ar', '24000', '-ac', '1', '-c:a', 'pcm_s16le', wav]);
+          } else if (voicebox) {
             // Voicebox's own WAV, brought to one format so the lines and pauses join cleanly.
             const raw = join(dir, `line${i}.wav`);
             writeFileSync(raw, await voiceboxSpeak(voicebox, lines[i], { language, onWait: (s) => { job.step = `Speaking line ${i + 1} of ${lines.length} in Voicebox (${s} s${i === 0 && s > 20 ? '; the first line loads its model' : ''})`; } }));
@@ -332,7 +342,7 @@ export function startVoice(body = {}) {
       const list = join(dir, 'list.txt');
       const silence = join(dir, 'gap.wav');
       const ffmpeg = process.env.FFMPEG || 'ffmpeg';
-      const rate = voicebox || kokoro ? 24000 : JSON.parse(readFileSync(`${modelFile(id)}.json`, 'utf8')).audio?.sample_rate || 22050;
+      const rate = outside || kokoro ? 24000 : JSON.parse(readFileSync(`${modelFile(id)}.json`, 'utf8')).audio?.sample_rate || 22050;
       await run(ffmpeg, ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', `anullsrc=r=${rate}:cl=mono`, '-t', String(gap), '-c:a', 'pcm_s16le', silence]);
       const parts = [];
       files.forEach((f, i) => {

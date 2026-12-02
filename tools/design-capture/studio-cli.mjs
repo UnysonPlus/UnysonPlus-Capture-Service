@@ -60,7 +60,7 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
   object3d "<description>"  A 3D object built from a description as a GLB for a 3D layer: designed in parts, measured (parts
                             touch, none buried, sane sizes), fixed up to 3 times, looked at from four sides; --out object.glb
   translate <project>       A copy of a workspace project in another language (--to es): every word on screen translated,
-                            every voice-over spoken again in a voice for it (the kit's free voice, or --voice voicebox:<profile>
+                            every voice-over spoken again in a voice for it (the kit's free voice, or --voice voicebox:<profile> / voicestudio:<name>
                             to keep a Voicebox voice: en zh ja ko de fr ru pt es it), captions and word pins following the new words
   web-export <scene|project> The scene made light for a web page: every picture and video sized to the largest it is drawn
                             (measured), stills as WebP, videos trimmed to the seconds they play without sound, sounds

@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { aiBackend, askText, askWithImages, extractJson, stripReasoning } from './to-ai.mjs';
-import { pageHtml } from './studio-render.mjs';
+import { launchRenderer, pageHtml } from './studio-render.mjs';
 
 const clip = (s, n) => String(s || '').slice(0, n);
 const err = (msg, code = 400) => Object.assign(new Error(msg), { code });
@@ -124,7 +124,9 @@ export async function renderStills({ scene, playerBase, times, width = 1280 }) {
   const aspect = bp ? bp.aspect[0] / bp.aspect[1] : 16 / 9;
   const height = Math.round(width / aspect);
   const dir = mkdtempSync(join(tmpdir(), 'upw-stills-'));
-  const browser = await chromium.launch({ channel: process.env.CAPTURE_CHANNEL || 'chrome', headless: true, args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--hide-scrollbars'] });
+  // On the graphics card when there is one, as renders are: the software renderer took over a minute a frame on a
+  // full-frame filter (a Sticker outline on a cut-out video), so checks and stills timed out on scenes that render fine.
+  const { browser } = await launchRenderer();
   try {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
     await page.setContent(pageHtml(scene, playerBase, { composite: true }), { waitUntil: 'load', timeout: 60000 });

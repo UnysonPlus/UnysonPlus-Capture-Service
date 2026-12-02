@@ -106,7 +106,7 @@ const TOOLS = [
         blur: { type: 'number', description: 'Motion blur: sub-frames blended into each frame (4-16; 8 is a good start). Fast moves look filmed instead of stepped; rendering takes that many times longer.' },
         ...sceneArg, ...player,
         out: { type: 'string', description: 'Where to write the video (default: next to where the kit runs).' },
-        width: { type: 'number' }, height: { type: 'number' },
+        width: { type: 'number', description: 'Pixels. Leave both out for the scene\'s own shape at 1080p (9:16 → 1080x1920, 1:1 → 1080x1080, 16:9 → 1920x1080); give one and the other follows the shape.' }, height: { type: 'number' },
         fps: { type: 'number', enum: [24, 25, 30, 50, 60] }, format: { type: 'string', enum: ['mp4', 'webm', 'mov'] },
         transparent: { type: 'boolean', description: 'See-through background (webm or mov only): graphics to lay over footage.' },
         composite: { type: 'boolean', description: 'Keep reference footage in the video.' },
@@ -274,7 +274,7 @@ ${r.chapters.text}`)];
   },
   {
     name: 'scene_translate',
-    description: `A copy of a workspace project in another language (the original is not changed). Every word on screen is translated (text layers and their per-screen versions, alt text, link labels, diagram nodes, list items, the title), every voice-over that has a script (or words) is spoken again in a voice for that language and timed in it, captions follow the new words, and word pins (layers and clips pinned to a word of a voice, "at"/"until") move to the translated words, so they play on the new voice. Brand names, {{placeholders}}, URLs, numbers and *emphasis* are kept. to = a two-letter language code. voice: default the kit's free voice for the language (es fr de it pt nl pl sv tr ru uk zh vi id hi ar); voicebox:<profile> keeps a Voicebox voice (it speaks en zh ja ko de fr ru pt es it). Returns the new project's link and what to look at: lines that got longer and now run into the next voice-over, pins that lost their word. Needs the kit's AI backend and FFmpeg. Check and look at stills of the copy before handing it over.`,
+    description: `A copy of a workspace project in another language (the original is not changed). Every word on screen is translated (text layers and their per-screen versions, alt text, link labels, diagram nodes, list items, the title), every voice-over that has a script (or words) is spoken again in a voice for that language and timed in it, captions follow the new words, and word pins (layers and clips pinned to a word of a voice, "at"/"until") move to the translated words, so they play on the new voice. Brand names, {{placeholders}}, URLs, numbers and *emphasis* are kept. to = a two-letter language code. voice: default the kit's free voice for the language (es fr de it pt nl pl sv tr ru uk zh vi id hi ar); voicebox:<profile> keeps a Voicebox voice (it speaks en zh ja ko de fr ru pt es it); voicestudio:<name> a VoiceStudio voice. Returns the new project's link and what to look at: lines that got longer and now run into the next voice-over, pins that lost their word. Needs the kit's AI backend and FFmpeg. Check and look at stills of the copy before handing it over.`,
     inputSchema: { type: 'object', properties: { project: { type: 'string', description: 'The workspace project to translate.' }, to: { type: 'string', description: 'Two-letter language code, e.g. es.' }, voice: { type: 'string', description: 'Voice id for the new voice-overs (optional).' }, name: { type: 'string', description: 'Name of the new project (default "<title> (<Language>)").' } }, required: ['project', 'to'] },
     run: async (a) => {
       const r = await (await import('./studio-translate.mjs')).translateProject({ project: a.project, to: a.to, voice: a.voice, name: a.name });
@@ -314,7 +314,7 @@ ${r.chapters.text}`)];
   },
   {
     name: 'screencast_voice',
-    description: `Speaks every line of a recording's narration.json on its own with the kit's voices (voice: a Piper or Kokoro id, or voicebox:<profile>), voice-checks each against its text (changed words, pauses mid-phrase, questions that do not rise) and writes voice.json for studio-cli screencast --voice. Reports lines that run into the next step: shorten them, never speed the voice up. Needs the kit running.`,
+    description: `Speaks every line of a recording's narration.json on its own with the kit's voices (voice: a Piper or Kokoro id, voicebox:<profile>, or voicestudio:<name> for a VoiceStudio voice such as voicestudio:Jon), voice-checks each against its text (changed words, pauses mid-phrase, questions that do not rise) and writes voice.json for studio-cli screencast --voice. Reports lines that run into the next step: shorten them, never speed the voice up. Needs the kit running.`,
     inputSchema: { type: 'object', properties: { folder: { type: 'string' }, voice: { type: 'string' }, file: { type: 'string', description: 'The narration file (default narration.json).' } }, required: ['folder'] },
     run: async (a) => {
       const r = await (await import('./studio-narrate.mjs')).voiceNarration(a.folder, { voice: a.voice, file: a.file });
@@ -341,12 +341,45 @@ ${r.chapters.text}`)];
     },
   },
   {
+    name: 'video_watch',
+    description: `Watch a video: frames from it, chosen within a budget, each with its time and the words spoken around it. Moments you name (at) come first, then each time a cue word is said (cues), then every new shot, then even spacing, inside an optional focus range (from/to). Use it to see what a video shows before describing, cutting or remaking it, or to check a render at the moments that matter. file, or url (a direct video, or a video page when yt-dlp is installed; fetched and deleted after). The words come from its captions or the kit's speech recognition.`,
+    inputSchema: { type: 'object', properties: {
+      file: { type: 'string', description: 'The video, on this computer.' },
+      url: { type: 'string', description: 'Or a link to it.' },
+      frames: { type: 'number', description: 'The budget: how many frames (default 12, at most 40).' },
+      from: { type: 'number', description: 'Look only from this second.' },
+      to: { type: 'number', description: 'Look only up to this second.' },
+      at: { type: 'array', items: { type: 'number' }, description: 'Moments to see for sure (seconds).' },
+      cues: { type: 'array', items: { type: 'string' }, description: 'Words or phrases: a frame each time one is spoken.' },
+      words: { type: 'boolean', description: 'Read the words spoken (default true; false skips speech recognition when there are no captions).' } } },
+    run: async (a) => {
+      const w = await import('./studio-watch.mjs');
+      const got = a.file ? null : a.url ? await w.fetchVideo(a.url) : null;
+      if (!a.file && !got) throw new Error('Give the video: file, or url.');
+      try {
+        const r = await w.watchVideo({ file: a.file || got.file, budget: a.frames ?? 12, from: a.from, to: a.to, at: a.at || [], cues: a.cues || [], captions: got?.captions || [], words: a.words !== false,
+          transcribe: async (f) => tools.transcribeFile(f) });
+        const fs = await import('node:fs');
+        const head = `${r.duration} s, ${r.width}x${r.height}, ${r.cuts} cut(s); ${r.frames.length} frame(s); words from ${r.wordsFrom}.`;
+        const out = [text(r.transcript ? `${head}\nTranscript: ${r.transcript.slice(0, 6000)}` : head)];
+        for (const f of r.frames) out.push(text(`${f.t} s (${f.why})${f.words ? `: "${f.words}"` : ''}`), { type: 'image', mimeType: 'image/jpeg', data: fs.readFileSync(f.file).toString('base64') });
+        fs.rmSync(r.dir, { recursive: true, force: true });
+        return out;
+      } finally { got?.cleanup(); }
+    },
+  },
+  {
     name: 'video_like_this',
     description: `Make one like this: give a video the person likes. Returns how it is made (structure, pacing, text style, cuts and motion, look, what its pacing suggests for music) as a brief, and its measured rhythm fitted to the new length (sections and the moments to put a cut, reveal or new text on). Build the person's OWN scene to it with their content: never copy the reference's words, names, logos, people or footage.`,
-    inputSchema: { type: 'object', properties: { file: { type: 'string' }, seconds: { type: 'number', description: 'The length of the new scene in seconds (default: the same as the reference).' } }, required: ['file'] },
+    inputSchema: { type: 'object', properties: { file: { type: 'string', description: 'The video, on this computer.' }, url: { type: 'string', description: 'Or a link: a direct video address, or a video page (YouTube, Instagram, TikTok…) when yt-dlp is installed. Fetched to a temporary folder, its captions read first, studied and deleted.' }, seconds: { type: 'number', description: 'The length of the new scene in seconds (default: the same as the reference).' } } },
     run: async (a) => {
-      const r = await (await import('./studio-likethis.mjs')).likeThis({ file: a.file, seconds: a.seconds });
-      return [text(`${r.brief}\n\n${r.context}`)];
+      const got = a.file ? null : a.url ? await (await import('./studio-watch.mjs')).fetchVideo(a.url) : null;
+      if (!a.file && !got) throw new Error('Give the video: file, or url.');
+      try {
+        const r = await (await import('./studio-likethis.mjs')).likeThis({ file: a.file || got.file, seconds: a.seconds });
+        const words = got?.captions.length ? `\n\nIts words (from its captions; do not reuse them): ${got.captions.map((c) => c.text).join(' ').slice(0, 4000)}` : '';
+        return [text(`${r.brief}\n\n${r.context}${words}`)];
+      } finally { got?.cleanup(); }
     },
   },
   {
@@ -385,12 +418,19 @@ ${r.parts.map((p, i) => `${i + 1}. ${p.from}-${p.to} s (${p.why})${p.title ? `: 
   {
     name: 'video_reference',
     description: `Learn the rhythm of a reference reel (one that works, or the client's own best one) before building a scene like it: every hard cut, every motion peak (reveals, wipes, transitions), the pace in plain words, 3-8 sections at real moments, and a numbered contact sheet of its shots (returned as an image: look at it). With scene_path, the rhythm is fitted to that scene's length and added as markers r1, r2… (section names as labels), so each clip can start on a beat; the scene file is updated. Only the timing is taken from the reference, never its footage or design.`,
-    inputSchema: { type: 'object', properties: { file: { type: 'string', description: 'The reference video.' }, threshold: { type: 'number', description: 'Cut sensitivity 0-1 (default 0.2; lower finds softer cuts).' }, scene_path: { type: 'string', description: 'Optional: a scene file to put the rhythm on as markers.' }, sections_only: { type: 'boolean', description: 'With scene_path: mark only the section starts, not every moment.' }, out: { type: 'string', description: 'Where to write the timing map (default <video>.reference.json).' } }, required: ['file'] },
+    inputSchema: { type: 'object', properties: { file: { type: 'string', description: 'The reference video.' }, url: { type: 'string', description: 'Or a link to it (a direct video, or a video page when yt-dlp is installed): fetched, studied, deleted. The timing map is then written next to scene_path, or to out.' }, threshold: { type: 'number', description: 'Cut sensitivity 0-1 (default 0.2; lower finds softer cuts).' }, scene_path: { type: 'string', description: 'Optional: a scene file to put the rhythm on as markers.' }, sections_only: { type: 'boolean', description: 'With scene_path: mark only the section starts, not every moment.' }, out: { type: 'string', description: 'Where to write the timing map (default <video>.reference.json).' } }, required: ['file'] },
     run: async (a) => {
       const ref = await import('./studio-reference.mjs');
       const fs = await import('node:fs');
-      const base = a.file.replace(/\.[^.\\/]+$/, '');
-      const map = await ref.analyseReference(a.file, { threshold: a.threshold ?? 0.2, sheet: `${base}.reference.jpg` });
+      const got = a.file ? null : a.url ? await (await import('./studio-watch.mjs')).fetchVideo(a.url) : null;
+      if (!a.file && !got) throw new Error('Give the reference: file, or url.');
+      // A fetched video is deleted after: its map and contact sheet go next to the scene (or to out), not beside it.
+      const { tmpdir } = await import('node:os');
+      const { join: pjoin } = await import('node:path');
+      const keep = a.out ? a.out.replace(/\.json$/i, '').replace(/\.reference$/i, '') : a.scene_path ? a.scene_path.replace(/\.[^.\\/]+$/, '-reference') : pjoin(tmpdir(), `upw-reference-${Date.now()}`);
+      const base = a.file ? a.file.replace(/\.[^.\\/]+$/, '') : keep;
+      let map;
+      try { map = await ref.analyseReference(a.file || got.file, { threshold: a.threshold ?? 0.2, sheet: `${base}.reference.jpg` }); } finally { got?.cleanup(); }
       const out = a.out || `${base}.reference.json`;
       fs.writeFileSync(out, JSON.stringify(map, null, 2));
       let marked = '';
@@ -524,7 +564,7 @@ ${g.note}`)];
   {
     name: 'voice_over',
     description: 'Speaks a script with the kit\'s voice engine and saves it as one sound file (out), plus its word times beside it (<out>.words.json). Give the lines in order; each stays a line with its own start and end, to land reveals on. The kit must be running, with a voice installed in the Studio (Add-ons). Write words as they should sound.',
-    inputSchema: { type: 'object', properties: { lines: { type: 'array', items: { type: 'string' } }, voice: { type: 'string', description: 'A voice id (default: the kit\'s default voice).' }, out: { type: 'string' } }, required: ['lines', 'out'] },
+    inputSchema: { type: 'object', properties: { lines: { type: 'array', items: { type: 'string' } }, voice: { type: 'string', description: 'A voice id (default: the kit\'s default voice): a Piper or Kokoro id, voicebox:<profile> for a Voicebox voice, or voicestudio:<name> for a VoiceStudio voice (voicestudio:Jon; the app must be open; about a minute a line).' }, out: { type: 'string' } }, required: ['lines', 'out'] },
     run: async (a) => {
       const kit = `http://127.0.0.1:${Number(process.env.PORT) || 8787}/studio/voice`;
       const start = await fetch(kit, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ lines: a.lines, voice: a.voice }) }).then((r) => r.json()).catch(() => null);
