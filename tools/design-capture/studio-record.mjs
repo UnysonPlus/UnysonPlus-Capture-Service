@@ -33,6 +33,13 @@ const CURSOR = `(() => {
     let xy = [-50, -50]; try { xy = JSON.parse(sessionStorage.getItem('__rxy')) || xy; } catch {}
     c.style.left = xy[0] + 'px'; c.style.top = xy[1] + 'px';
     addEventListener('mousemove', (e) => { c.style.left = e.clientX + 'px'; c.style.top = e.clientY + 'px'; try { sessionStorage.setItem('__rxy', JSON.stringify([e.clientX, e.clientY])); } catch {} }, true);
+    // cursor: 'hand' draws an open hand that closes while the button is down (a drag reads as grabbing).
+    const k = window.__cursor || {}; const hand = k.style === 'hand';
+    if (k.size && k.size !== 1) { c.style.scale = String(k.size); c.style.transformOrigin = hand ? '13px 10px' : '3px 2px'; }
+    const OPEN = '<svg width="26" height="28" viewBox="0 0 26 28" style="filter:drop-shadow(0 2px 3px rgba(0,0,0,.4))"><g fill="#fff" stroke="#111" stroke-width="1.5" stroke-linejoin="round"><rect x="7" y="2" width="3.4" height="13" rx="1.7"/><rect x="10.6" y="1" width="3.4" height="14" rx="1.7"/><rect x="14.2" y="2" width="3.4" height="13" rx="1.7"/><rect x="17.8" y="4.5" width="3.2" height="11" rx="1.6"/><path d="M7 12 L3.2 9.2 C1.6 8.2 0.4 10 1.6 11.6 L6.5 19 C8 22.5 10 26 14.5 26 C19 26 21 23 21 18.5 L21 12 Z"/></g></svg>';
+    const FIST = '<svg width="26" height="28" viewBox="0 0 26 28" style="filter:drop-shadow(0 2px 3px rgba(0,0,0,.4))"><g fill="#fff" stroke="#111" stroke-width="1.5" stroke-linejoin="round"><path d="M5 11 C5 8 7 7 9 7.5 C10 6 12.5 6 13.5 7.2 C14.8 6 17.2 6.3 18 7.8 C19.8 7.2 21.5 8.5 21.5 10.5 L21.5 18 C21.5 23 18.5 26 14 26 C9 26 5 22.5 5 17 Z"/><path d="M9.5 8 L9.5 12 M13.5 7.5 L13.5 12 M17.8 8 L17.8 12" fill="none"/></g></svg>';
+    if (hand) { c.innerHTML = OPEN; c.style.width = '26px'; c.style.height = '28px'; c.style.marginLeft = '-13px'; c.style.marginTop = '-10px'; }
+    if (hand) { addEventListener('mousedown', () => { c.innerHTML = FIST; }, true); addEventListener('mouseup', () => { c.innerHTML = OPEN; }, true); }
     addEventListener('mousedown', (e) => { c.style.transform = 'translate(-3px,-2px) scale(.85)'; const r = document.createElement('div'); r.className = '__rr'; r.style.left = e.clientX + 'px'; r.style.top = e.clientY + 'px'; document.body.appendChild(r); setTimeout(() => r.remove(), 600); }, true);
     addEventListener('mouseup', () => { c.style.transform = 'translate(-3px,-2px)'; }, true);
   };
@@ -72,6 +79,8 @@ export async function record(spec, outDir, onStep = () => {}) {
   const actions = [];
   try {
     const ctx = await browser.newContext({ viewport: { width: vw, height: vh }, deviceScaleFactor: scale });
+    // spec.cursor: { style: 'arrow' | 'hand', size: 1 } (size scales it, e.g. 2.5 for a phone-sized video).
+    await ctx.addInitScript(`window.__cursor = ${JSON.stringify(spec.cursor || {})};`);
     await ctx.addInitScript(`window.__hide = ${JSON.stringify(HIDE + (spec.hide || ''))};`);
     await ctx.addInitScript(CURSOR);
     const p = await ctx.newPage();
@@ -212,8 +221,20 @@ export async function record(spec, outDir, onStep = () => {}) {
           await sleep(500);
           break;
         }
-        case 'drag': await drag(target(s.from), await box(target(s.to)), label); break;
-        case 'scroll': { const a = now(); for (let k = 0, by = s.by || 300; k < Math.abs(by); k += 6) { await p.mouse.wheel(0, Math.sign(by) * 6); await sleep(16); } log('scroll', label, null, a); break; }
+        case 'drag': {
+          // `to` is a target; or `by: [dx, dy]` drags that far from the middle of `from` (a 3D ring, a slider, a map).
+          if (s.by) { const r = await box(target(s.from)); await drag(target(s.from), { x: r.x + r.width / 2 + s.by[0], y: r.y + r.height / 2 + (s.by[1] || 0), width: 0, height: 0 }, label); }
+          else await drag(target(s.from), await box(target(s.to)), label);
+          break;
+        }
+        case 'scroll': {
+          // `by` pixels, or `to` a target, which ends `offset` px below the top of the screen (a section's heading).
+          // `step` = pixels per wheel tick (default 6, a slow read; 30-40 a quick flick).
+          const a = now(), st = s.step || 6;
+          const wheel = async (by) => { for (let k = 0; k < Math.abs(by); k += st) { await p.mouse.wheel(0, Math.sign(by) * Math.min(st, Math.abs(by) - k)); await sleep(16); } };
+          if (s.to) { for (let pass = 0; pass < 3; pass++) { const r = await target(s.to).first().boundingBox(); if (!r) break; const by = Math.round(r.y - (s.offset ?? 80)); if (Math.abs(by) < 4) break; await wheel(by); await sleep(350); } }
+          else await wheel(s.by || 300);
+          log('scroll', label, null, a); break; }
         case 'wait': await sleep(s.ms || 600); break;
         case 'upload': {
           // Choosing a file: the cursor goes to the file field (or its button: `click`) and the file is set, since a

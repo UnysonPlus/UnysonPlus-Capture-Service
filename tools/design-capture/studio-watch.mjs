@@ -81,9 +81,12 @@ export async function fetchVideo(url, { onStep = () => {} } = {}) {
   try {
     // A direct video file: the address itself answers with video.
     onStep('Looking at the address');
-    const head = await fetch(url, { method: 'GET', redirect: 'follow', headers: { 'user-agent': 'Mozilla/5.0 (Unyson+ Kinetic Scenes)' } });
-    const type = head.headers.get('content-type') || '';
-    if (head.ok && (/^video\//.test(type) || (/octet-stream/.test(type) && /\.(mp4|webm|mov|m4v|mkv)(\?|$)/i.test(u.pathname)))) {
+    // A video page's own answer can be too big for Node's fetch (YouTube's headers overflow it): that is a page, not a
+    // file, so it goes on to yt-dlp instead of failing with "fetch failed".
+    let head = null;
+    try { head = await fetch(url, { method: 'GET', redirect: 'follow', headers: { 'user-agent': 'Mozilla/5.0 (Unyson+ Kinetic Scenes)' } }); } catch { head = null; }
+    const type = head?.headers.get('content-type') || '';
+    if (head?.ok && (/^video\//.test(type) || (/octet-stream/.test(type) && /\.(mp4|webm|mov|m4v|mkv)(\?|$)/i.test(u.pathname)))) {
       const size = Number(head.headers.get('content-length') || 0);
       if (size > MAX_DOWNLOAD) throw Object.assign(new Error('That video is over 1.5 GB: trim it first, or give a shorter one.'), { code: 400 });
       onStep('Downloading the video');
@@ -91,7 +94,7 @@ export async function fetchVideo(url, { onStep = () => {} } = {}) {
       await pipeline(Readable.fromWeb(head.body), createWriteStream(file));
       return { file, captions: [], source: 'file', cleanup };
     }
-    try { await head.body?.cancel(); } catch { /* nothing to cancel */ }
+    try { await head?.body?.cancel(); } catch { /* nothing to cancel */ }
     // A video page: yt-dlp, if the person has it.
     if (!(await ytdlpAvailable())) {
       throw Object.assign(new Error('That address is a web page, not a video file. To read video pages (YouTube, Instagram, TikTok, Vimeo and others), '

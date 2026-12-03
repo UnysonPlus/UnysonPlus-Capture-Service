@@ -108,10 +108,26 @@ export async function ensureAce(folder, onStep = () => {}) {
   await starting;
 }
 
+// node:http, not fetch: fetch gives up waiting for an answer after 300 s whatever the timeout, and a long track (or
+// any track on a small graphics card, where ACE-Step moves its model to and from the processor) takes longer.
 async function post(path, body, timeout) {
-  const r = await fetch(URL_ + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(timeout) });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok || (j.code && j.code !== 200)) throw new Error(`ACE-Step could not make the music: ${j.error || j.detail || r.status}.`);
+  const { request } = await import('node:http');
+  const data = JSON.stringify(body);
+  const { status, text } = await new Promise((ok, bad) => {
+    const req = request(URL_ + path, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } }, (res) => {
+      let t = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { t += c; });
+      res.on('end', () => ok({ status: res.statusCode, text: t }));
+      res.on('error', bad);
+    });
+    req.setTimeout(timeout, () => req.destroy(new Error(`ACE-Step did not answer within ${Math.round(timeout / 60e3)} minutes.`)));
+    req.on('error', bad);
+    req.end(data);
+  });
+  let j = {};
+  try { j = JSON.parse(text); } catch { /* not JSON */ }
+  if (status !== 200 || (j.code && j.code !== 200)) throw new Error(`ACE-Step could not make the music: ${j.error || j.detail || status}.`);
   return j.data;
 }
 
@@ -131,7 +147,7 @@ export async function makeMusic(folder, { prompt, seconds = 30, bpm } = {}, onSt
       batch_size: 1, audio_format: 'mp3', inference_steps: 8, use_cot_caption: false, thinking: false,
     };
     if (bpm) body.bpm = Math.max(40, Math.min(220, Math.round(bpm)));
-    const { task_id } = await post('/release_task', body, 20 * 60e3);
+    const { task_id } = await post('/release_task', body, 60 * 60e3);
     const [res] = await post('/query_result', { task_id_list: [task_id] }, 30000);
     const item = JSON.parse(res?.result || '[]')[0];
     if (!item?.url) throw new Error('ACE-Step finished without a file.');
