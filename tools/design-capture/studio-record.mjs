@@ -207,7 +207,7 @@ export async function record(spec, outDir, onStep = () => {}) {
       switch (s.do) {
         case 'click': await click(target(s.target), label); break;
         case 'dblclick': await click(target(s.target), label, true); break;
-        case 'hover': { const r = await box(target(s.target)); const a = now(); await moveTo(r.x + r.width / 2, r.y + r.height / 2); log('hover', label, r, a); break; }
+        case 'hover': { const r = await box(target(s.target)); const a = now(); await moveTo(r.x + r.width * (s.at ? s.at[0] : 0.5), r.y + r.height * (s.at ? s.at[1] : 0.5)); log('hover', label, r, a); break; }
         case 'type': if (s.target) await click(target(s.target), label); if (s.clear) { await p.keyboard.press('Control+A'); } await typeText(s.text, label); break;
         case 'press': await p.keyboard.press(s.key); break;
         // A dropdown: the cursor goes to it and the choice is made (a native list does not show in the recording).
@@ -231,8 +231,9 @@ export async function record(spec, outDir, onStep = () => {}) {
           // `by` pixels, or `to` a target, which ends `offset` px below the top of the screen (a section's heading).
           // `step` = pixels per wheel tick (default 6, a slow read; 30-40 a quick flick).
           const a = now(), st = s.step || 6;
+          const settle = async () => { let last = -1, still = 0; for (let k = 0; k < 30 && still < 3; k++) { await sleep(50); const y = await p.evaluate(() => window.scrollY); still = y === last ? still + 1 : 0; last = y; } };
           const wheel = async (by) => { for (let k = 0; k < Math.abs(by); k += st) { await p.mouse.wheel(0, Math.sign(by) * Math.min(st, Math.abs(by) - k)); await sleep(16); } };
-          if (s.to) { for (let pass = 0; pass < 3; pass++) { const r = await target(s.to).first().boundingBox(); if (!r) break; const by = Math.round(r.y - (s.offset ?? 80)); if (Math.abs(by) < 4) break; await wheel(by); await sleep(350); } }
+          if (s.to) { for (let pass = 0; pass < (s.passes || 5); pass++) { const r = await target(s.to).first().boundingBox(); if (!r) break; const by = Math.round(r.y - (s.offset ?? 80)); if (Math.abs(by) < 4) break; await wheel(by); await settle(); } }
           else await wheel(s.by || 300);
           log('scroll', label, null, a); break; }
         case 'wait': await sleep(s.ms || 600); break;

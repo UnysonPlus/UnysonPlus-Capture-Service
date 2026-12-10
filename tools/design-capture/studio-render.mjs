@@ -295,6 +295,16 @@ function probeDuration(file) {
   });
 }
 
+function hasAudioStream(file) {
+  return new Promise((resolve) => {
+    const p = spawn(process.env.FFPROBE || 'ffprobe', ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', file], { stdio: ['ignore', 'pipe', 'ignore'] });
+    let out = '';
+    p.stdout.on('data', (d) => { out += d; });
+    p.on('error', () => resolve(true));
+    p.on('exit', (code) => resolve(code !== 0 || out.trim() !== ''));
+  });
+}
+
 /**
  * The scene's sound as ffmpeg inputs and one mix: each clip trimmed, faded, delayed to its start and
  * mixed at its volume. Uploaded clips (data: URLs) are written to a temp folder; addresses downloaded.
@@ -344,6 +354,9 @@ async function audioMix(scene, tmp, firstInput, page) {
       console.warn('[studio-render] skipped audio', c.id, String(e && e.message || e));
       continue;
     }
+    // Footage with no sound track (a screen recording, a silent clip with a sound level set) has nothing to mix: its
+    // [n:a] matched no stream and ffmpeg refused the whole render ("matches no streams", 2026-12-04).
+    if (!(await hasAudioStream(file))) continue;
     const fileLen = await probeDuration(file);
     const trimIn = Math.max(0, +c.offset || 0);
     const room = Math.max(0.05, (+scene.duration || 0) - Math.max(0, +c.start || 0));
@@ -515,6 +528,11 @@ async function run(job, scene, playerBase) {
     // then rejects it with nobody listening: Node treated that as fatal and took the whole kit down (Stop in Videos
     // from a spreadsheet, 2026-11-28). Marked handled; the normal path still awaits it and gets its error.
     finished.catch(() => {});
+    // When ffmpeg stops early (a bad input, out of memory), the next frame written to it fails with "write EOF" on
+    // the pipe. Unhandled, that error took the whole kit down (2026-12-04); kept here, the render ends with ffmpeg's
+    // own message instead.
+    let pipeErr = null;
+    enc.stdin.on('error', (e) => { pipeErr = e; });
 
     // More tabs with the same scene: frame f is taken by tab f % n, each tab moving forward through its own frames.
     const pages = [page];
@@ -560,7 +578,8 @@ async function run(job, scene, playerBase) {
       }
       const jpg = await pending.get(f);
       pending.delete(f);
-      if (!enc.stdin.write(jpg)) await new Promise((r) => enc.stdin.once('drain', r));
+      if (pipeErr || enc.exitCode !== null) { await finished; throw new Error(`ffmpeg stopped early: ${encErr.trim().slice(-300)}`); }
+      if (!enc.stdin.write(jpg)) await Promise.race([new Promise((r) => enc.stdin.once('drain', r)), finished]);
       job.done = Math.floor((f + 1) / S);
     }
     enc.stdin.end();

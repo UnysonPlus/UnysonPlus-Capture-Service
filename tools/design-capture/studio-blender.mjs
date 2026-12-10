@@ -443,3 +443,147 @@ export async function blenderRender({ script, out, seconds = 4, fps = 30, width 
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+/** Importing a file as a script: only what its scene would render (no cameras, lights or hidden objects). */
+function importScript(file) {
+  const ext = extname(file).toLowerCase();
+  if (ext !== '.blend' && !IMPORTERS[ext]) throw new Error(`Can't use ${ext} files: use .py, .blend, .glb, .gltf, .fbx, .obj, .stl, .ply or .usd (usdz, usdc).`);
+  return `
+F = ${JSON.stringify(resolve(file).replace(/\\/g, '/'))}
+${ext === '.blend' ? '' : IMPORTERS[ext]}
+scene_objs = set(bpy.context.scene.objects)
+for o in list(bpy.data.objects):
+    if o not in scene_objs or o.hide_render or o.type in ('CAMERA', 'LIGHT', 'LIGHT_PROBE', 'SPEAKER'):
+        bpy.data.objects.remove(o, do_unlink=True)
+`;
+}
+
+const FRAMES_AFTER = (P) => `
+P = json.loads(${JSON.stringify(JSON.stringify(P))})
+sc = bpy.context.scene
+objs = [o for o in bpy.data.objects if o.type in ('MESH', 'CURVE', 'SURFACE', 'META', 'FONT', 'EMPTY', 'ARMATURE')]
+meshes = [o for o in objs if o.type in ('MESH', 'CURVE', 'SURFACE', 'META', 'FONT') and not o.hide_render]
+if not meshes:
+    print('UPW_SCRIPT_ERROR ' + json.dumps('There is no object to render.')); sys.exit(3)
+sc.render.engine = EEVEE
+sc.render.resolution_x = P['w']; sc.render.resolution_y = P['h']; sc.render.resolution_percentage = 100
+sc.render.film_transparent = True
+sc.view_settings.view_transform = 'Standard'
+sc.render.image_settings.file_format = 'PNG'; sc.render.image_settings.color_mode = 'RGBA'
+if sc.world is None:
+    wd = bpy.data.worlds.new('W'); sc.world = wd; wd.use_nodes = True; wd.node_tree.nodes['Background'].inputs[1].default_value = 0.5
+bpy.context.view_layer.update()
+if P['spin']:
+    # A turntable: the object turns about its own middle under a camera and lights that stay still, sized so that it
+    # never leaves the picture on the way round.
+    lo, hi = bounds(meshes)
+    mid = mathutils.Vector([(lo[i] + hi[i]) / 2 for i in range(3)])
+    size = max(hi[i] - lo[i] for i in range(3)) or 1
+    root = bpy.data.objects.new('Turntable', None); bpy.context.collection.objects.link(root)
+    for o in objs:
+        if o.parent is None and o is not root: o.parent = root
+    root.scale = (2 / size,) * 3
+    base = mathutils.Vector([-c * 2 / size for c in mid])
+    root.location = base
+    bpy.context.view_layer.update()
+    pts = []
+    dg = bpy.context.evaluated_depsgraph_get()
+    for o in meshes:
+        ev = o.evaluated_get(dg)
+        pts += [ev.matrix_world @ mathutils.Vector(c) for c in ev.bound_box]
+    rad = max(math.hypot(p.x, p.y) for p in pts); half = max(abs(p.z) for p in pts)
+    cd = bpy.data.cameras.new('Cam'); cd.sensor_fit = 'VERTICAL'; cd.angle_y = math.radians(28); cd.clip_start = 0.01
+    cam = bpy.data.objects.new('Cam', cd); bpy.context.collection.objects.link(cam); sc.camera = cam
+    e = math.radians(P['elevation'])
+    # The swept cylinder's outline: half its width, and half its height as seen from the camera's elevation.
+    tv = math.tan(cd.angle_y / 2); th = tv * P['w'] / P['h']
+    d = max(rad / th, (half * math.cos(e) + rad * abs(math.sin(e))) / tv) * P['margin'] + rad
+    cam.location = (0, -d * math.cos(e), d * math.sin(e))
+    cam.rotation_euler = (-cam.location).to_track_quat('-Z', 'Y').to_euler()
+    add_light_rig(0.55)
+    n = P['frames']
+    for i in range(n):
+        # Minus: in the Image Sequence element a drag to the right goes back through the frames, so the front of the
+        # object follows the hand. Nothing repeats at the join: frame 1 comes after the last one.
+        a = -math.radians(P['turn']) * i / (n if P['turn'] >= 360 else max(1, n - 1))
+        root.rotation_euler = (0, 0, a)
+        root.location = mathutils.Matrix.Rotation(a, 3, 'Z') @ base
+        sc.render.filepath = P['dir'] + '/f%04d' % (i + 1)
+        bpy.ops.render.render(write_still=True)
+else:
+    # The object's own animation, spread over the frames asked for.
+    if sc.camera is None:
+        lo, hi = bounds(meshes); size = max(hi[i] - lo[i] for i in range(3)) or 2
+        c = mathutils.Vector([(lo[i] + hi[i]) / 2 for i in range(3)])
+        cd = bpy.data.cameras.new('Cam'); cam = bpy.data.objects.new('Cam', cd); bpy.context.collection.objects.link(cam); sc.camera = cam
+        cam.location = c + mathutils.Vector((0, -size * 2.2, size * 0.6))
+        cam.rotation_euler = (c - cam.location).to_track_quat('-Z', 'Y').to_euler()
+    add_light_rig(1)
+    ends = [k for act in bpy.data.actions for k in act.frame_range]
+    if ends: sc.frame_start = int(min(ends)); sc.frame_end = int(max(ends))
+    n = P['frames']
+    for i in range(n):
+        t = sc.frame_start + (sc.frame_end - sc.frame_start) * i / max(1, n - 1)
+        sc.frame_set(int(t), subframe=t - int(t))
+        sc.render.filepath = P['dir'] + '/f%04d' % (i + 1)
+        bpy.ops.render.render(write_still=True)
+print('UPW_DONE')
+`;
+
+/** A .zip of files that are already compressed (stored as they are). files: [{ name, data }]. */
+function zipStore(files) {
+  const table = Array.from({ length: 256 }, (_, n) => { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; return c >>> 0; });
+  const crc = (b) => { let c = 0xffffffff; for (const x of b) c = table[(c ^ x) & 255] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  const local = [], central = [];
+  let at = 0;
+  for (const { name, data } of files) {
+    const nm = Buffer.from(name, 'utf8'), h = Buffer.alloc(30), c = Buffer.alloc(46), sum = crc(data);
+    h.writeUInt32LE(0x04034b50, 0); h.writeUInt16LE(20, 4); h.writeUInt16LE(0x21, 12); // dated 1980-01-01
+    h.writeUInt32LE(sum, 14); h.writeUInt32LE(data.length, 18); h.writeUInt32LE(data.length, 22); h.writeUInt16LE(nm.length, 26);
+    c.writeUInt32LE(0x02014b50, 0); c.writeUInt16LE(20, 4); c.writeUInt16LE(20, 6); c.writeUInt16LE(0x21, 14);
+    c.writeUInt32LE(sum, 16); c.writeUInt32LE(data.length, 20); c.writeUInt32LE(data.length, 24); c.writeUInt16LE(nm.length, 28); c.writeUInt32LE(at, 42);
+    local.push(h, nm, data); central.push(c, nm);
+    at += 30 + nm.length + data.length;
+  }
+  const dir = Buffer.concat(central), end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(dir.length, 12); end.writeUInt32LE(at, 16);
+  return Buffer.concat([...local, dir, end]);
+}
+
+/**
+ * A numbered set of pictures for the Unyson+ Image Sequence element, as one .zip to upload: a model turned full circle
+ * (a 360° product viewer), or its own animation (spin: false). Give a bpy script, or a file (.blend, .glb, .fbx, .obj,
+ * .stl, .ply, .usd). Transparent WebP, so the element's own background shows. Options: frames (2-600), width, height,
+ * turn (degrees, 360), elevation (how far above the object the camera is, degrees), margin (1 = fills the picture),
+ * quality (WebP, 1-100), out (the .zip), timeout (ms).
+ */
+export async function blenderFrames({ script = null, file = null, out, frames = 48, width = 1000, height = 1000, spin = true, turn = 360, elevation = 14, margin = 1.08, quality = 82, timeout = 1800000 }) {
+  if (!script && !file) throw new Error('Give a Blender script (bpy) or a model file.');
+  if (file && !existsSync(file)) throw new Error(`No file at ${file}.`);
+  const num = (v, d, lo, hi) => Math.max(lo, Math.min(hi, Number.isFinite(Number(v)) ? Number(v) : d));
+  const even = (v) => Math.round(v / 2) * 2;
+  const zip = resolve(out || join(tmpdir(), `blender-frames-${Date.now()}.zip`));
+  mkdirSync(join(zip, '..'), { recursive: true });
+  const dir = join(tmpdir(), `upw-bl-seq-${Date.now()}`);
+  mkdirSync(dir, { recursive: true });
+  const P = { dir: dir.replace(/\\/g, '/'), frames: Math.round(num(frames, 48, 2, 600)), w: even(num(width, 1000, 64, 4096)), h: even(num(height, 1000, 64, 4096)), spin: spin !== false, turn: num(turn, 360, 1, 360), elevation: num(elevation, 14, -80, 80), margin: num(margin, 1.08, 1, 4) };
+  const blend = file && extname(file).toLowerCase() === '.blend' ? resolve(file) : null;
+  try {
+    await runBlender(wrapper({ script: file ? importScript(file) : script, after: FRAMES_AFTER(P), clear: !blend }), timeout, blend);
+    const pngs = readdirSync(dir).filter((f) => f.endsWith('.png')).sort();
+    if (pngs.length !== P.frames) throw new Error(`Blender rendered ${pngs.length} of ${P.frames} frames.`);
+    const enc = await run(FFMPEG(), ['-y', '-v', 'error', '-i', join(dir, 'f%04d.png'), '-c:v', 'libwebp', '-pix_fmt', 'yuva420p', '-quality', String(Math.round(num(quality, 82, 1, 100))), '-f', 'image2', join(dir, 'frame-%04d.webp')]);
+    const webps = readdirSync(dir).filter((f) => f.endsWith('.webp')).sort();
+    if (webps.length !== pngs.length) throw new Error(`The frames could not be turned into WebP:\n${enc.out.slice(-800)}`);
+    const data = zipStore(webps.map((name) => ({ name, data: readFileSync(join(dir, name)) })));
+    writeFileSync(zip, data);
+    const picks = [0, 1, 2, 3].map((i) => Math.floor((i * pngs.length) / 4)).filter((v, i, a) => a.indexOf(v) === i).map((i) => join(dir, pngs[i]));
+    const preview = await sheet(picks, zip.replace(/\.zip$/i, '') + '.preview.png', P.w, P.h);
+    const warnings = [];
+    if (data.length > 12e6) warnings.push(`The set is ${(data.length / 1e6).toFixed(1)} MB, which visitors download: use fewer or smaller frames, or a lower quality.`);
+    return { zip, frames: webps.length, width: P.w, height: P.h, bytes: data.length, preview, warnings };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

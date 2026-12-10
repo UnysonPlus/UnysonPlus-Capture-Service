@@ -98,6 +98,7 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
                             memory, AI, Blender, the workspace and each add-on; ready to paste into a bug report
   blender model <script.py> Blender (in the background) runs an agent's bpy script; what it builds becomes a glTF model
                             for a 3D layer (centred, sized, modifiers applied) with a 4-view preview; --out, --project, --name
+  blender frames <script.py|model> Pictures of a model turned full circle, zipped for the Image Sequence element
   blender render <script.py> An animated Blender shot rendered with a transparent background to WebM for a footage layer
                             (--seconds, --fps, --width, --height). Scripts can use hex_color('#00B295') for exact colours
   batch <scene.json>        One video per row of a spreadsheet: --data rows.csv fills the scene's {{placeholders}} (a column
@@ -433,7 +434,13 @@ ${r.chapters.text}`, r);
         print(`Path-traced still for "${layerId}" at ${r.at} s, ${r.size.w} x ${r.size.h} px, in ${r.seconds} s on ${r.device}: ${still} (saved on the layer).`, r);
         return 0;
       }
-      if (!['model', 'render', 'import'].includes(what) || typeof script !== 'string') { print('Use: blender model <script.py> [--out x.glb] [--project p] [--name "..."], blender render <script.py> [--seconds 4 --fps 30 --width 1080 --height 1080] [--out x.webm] [--project p], or blender import <file.blend|.glb|.fbx|.obj|.stl|.usd> [--objects "Lamp,Shade"] [--out x.glb] [--project p]', {}); return 1; }
+      if (what === 'frames' && typeof script === 'string') {
+        // blender frames <script.py|model>: a numbered picture set (zip) for the Unyson+ Image Sequence element.
+        const r = await (await import('./studio-blender.mjs')).blenderFrames({ ...(/\.py$/i.test(script) ? { script: (await import('node:fs')).readFileSync(script, 'utf8') } : { file: script }), out: typeof a.out === 'string' ? a.out : undefined, frames: a.frames, width: a.width, height: a.height, spin: !a.animation, turn: a.turn, elevation: a.elevation, margin: a.margin, quality: a.quality });
+        print(`${r.zip}: ${r.frames} frames, ${r.width} x ${r.height} px, ${(r.bytes / 1e6).toFixed(1)} MB\nPreview: ${r.preview}\nIn WordPress: add an Image Sequence, Frames from "A zip of frames", Mode "Drag to turn".${r.warnings.map((w) => `\n- ${w}`).join('')}`, r);
+        return 0;
+      }
+      if (!['model', 'render', 'import'].includes(what) || typeof script !== 'string') { print('Use: blender model <script.py> [--out x.glb] [--project p] [--name "..."], blender render <script.py> [--seconds 4 --fps 30 --width 1080 --height 1080] [--out x.webm] [--project p], blender frames <script.py|model file> [--frames 48 --width 1000 --height 1000 --turn 360 --elevation 14 --animation] [--out x.zip], or blender import <file.blend|.glb|.fbx|.obj|.stl|.usd> [--objects "Lamp,Shade"] [--out x.glb] [--project p]', {}); return 1; }
       const bl = await import('./studio-blender.mjs');
       if (what === 'import') {
         // A model made in a live Blender session (saved .blend) or another tool, through the same checks and export.
