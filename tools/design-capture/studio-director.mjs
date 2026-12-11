@@ -18,6 +18,7 @@ import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { aiBackend, askText, askWithImages, extractJson, stripReasoning } from './to-ai.mjs';
 import { launchRenderer, pageHtml } from './studio-render.mjs';
+import { seenIssues } from './studio-seen.mjs';
 
 const clip = (s, n) => String(s || '').slice(0, n);
 const err = (msg, code = 400) => Object.assign(new Error(msg), { code });
@@ -117,8 +118,24 @@ export function keyMoments(scene) {
   return [...out].filter((t) => t >= 0 && t <= dur).map((t) => Math.round(t * 100) / 100).sort((a, b) => a - b).slice(0, 8);
 }
 
-/** Renders frames of a scene (JPEG files in a temp folder) and runs the player's own checks. */
-export async function renderStills({ scene, playerBase, times, width = 1280 }) {
+/** Opens a scene in a page and measures what a viewer can really see (studio-seen.mjs): words, orphans, promises. */
+export async function seeScene({ scene, playerBase }) {
+  if (!playerBase || !/^https?:\/\//.test(playerBase)) throw err('The Studio did not say where its player is.');
+  const { browser } = await launchRenderer();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
+    await page.setContent(pageHtml(scene, playerBase, { composite: true }), { waitUntil: 'load', timeout: 60000 });
+    await page.waitForFunction(() => window.__ready || window.__error, null, { timeout: 45000 }).catch(() => {});
+    const bad = await page.evaluate(() => window.__error || '');
+    if (bad) throw new Error(`The scene did not play: ${bad}`);
+    return await seenIssues(page, scene);
+  } finally {
+    await browser.close();
+  }
+}
+
+/** Renders frames of a scene (JPEG files in a temp folder) and runs the player's own checks. `seen`: also what a viewer can see. */
+export async function renderStills({ scene, playerBase, times, width = 1280, seen = false }) {
   if (!playerBase || !/^https?:\/\//.test(playerBase)) throw err('The Studio did not say where its player is.');
   const bp = (scene.stage?.breakpoints || [])[0];
   const aspect = bp ? bp.aspect[0] / bp.aspect[1] : 16 / 9;
@@ -155,7 +172,13 @@ export async function renderStills({ scene, playerBase, times, width = 1280 }) {
       await page.screenshot({ path: f, type: 'jpeg', quality: 72 });
       files.push({ t, file: f });
     }
-    return { dir, files, issues, layout };
+    // Never in the way of the rest: a scene this can't measure still gets its frames and its other checks.
+    const found = seen ? await seenIssues(page, scene).catch((e) => { console.error(`[studio-seen] ${e.message}`); return null; }) : [];
+    // Measured beats estimated: the player's own guess at a promise, or at a lonely last word, gives way to what was seen.
+    const kept = found && seen ? issues.filter((i) => !/ must be on screen by | must stay up for | must be gone by /.test(i)) : issues;
+    const kept2 = found && seen ? layout.filter((i) => !/alone on its last line|must stay inside the picture/.test(i)) : layout;
+    for (const i of found || []) kept2.push(`${i.severity} at ${i.t}s: ${i.message}`);
+    return { dir, files, issues: kept, layout: kept2, seen: !!seen && !!found };
   } finally {
     await browser.close();
   }
@@ -167,7 +190,7 @@ const REVIEW_SYSTEM = `You are a demanding motion designer reviewing a Unyson+ K
 person who asked for it. You are given the scene file, the Studio's Check scene report and rendered frames at key
 moments: each part once it has fully landed, everything in and nothing leaving yet. "layout" lists what was measured on
 those frames (words on words, a tick far from its words, uneven or off-centre lists, words crossing or touching a panel's
-edge): fix every one. Then look at every frame yourself and go through this list for each one:
+edge, words hard to read or hidden, a broken timing promise): fix every one. Then look at every frame yourself and go through this list for each one:
 - Alignment: things that belong together share an edge or a centre; a list sits centred under its heading.
 - Spacing: equal gaps between the items of a list; marks (ticks, bullets) next to their words, not at a box's edge.
 - Panels: words have room inside a panel and never touch or cross its edge; captions sit clear of panels.
@@ -246,7 +269,7 @@ export async function studioReview(input) {
   const scene = input.scene;
   if (!scene || typeof scene !== 'object') throw err('Give the scene to review.');
   if (!aiBackend()) throw err('AI is off in the AI Dev Kit. Connect an AI first.', 503);
-  let stills = await renderStills({ scene, playerBase: input.playerBase, times: Array.isArray(input.times) && input.times.length ? input.times.slice(0, 8) : 'settled' });
+  let stills = await renderStills({ scene, playerBase: input.playerBase, times: Array.isArray(input.times) && input.times.length ? input.times.slice(0, 8) : 'settled', seen: true });
   // A scene of continuous effects (particles, a grade, footage) has few "settled" moments, sometimes one: look at
   // frames spread across the whole scene instead, so the review sees how it plays, not a single instant.
   // The jury judges motion, so it needs enough frames: with fewer than six settled ones, frames spread across the whole
@@ -257,7 +280,9 @@ export async function studioReview(input) {
     const d = Number(scene.duration);
     const spread = [0.1, 0.28, 0.46, 0.64, 0.82, 0.96].map((f) => Math.round(f * d * 100) / 100);
     const times = [...new Set([...settled, ...spread])].sort((x, y) => x - y).filter((t, i, all) => i === 0 || t - all[i - 1] > 0.25);
+    const measured = stills.layout;
     stills = await renderStills({ scene, playerBase: input.playerBase, times });
+    stills.layout = [...new Set([...measured, ...stills.layout])];
   }
   // Too many frames slow the look down: keep up to ten, spread across the scene.
   if (stills.files.length > 10) stills.files = stills.files.filter((_, i, all) => i % Math.ceil(all.length / 10) === 0 || i === all.length - 1);

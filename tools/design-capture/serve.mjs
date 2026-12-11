@@ -1262,6 +1262,21 @@ const __handler = (req, res) => {
     return;
   }
 
+  // Kinetic Scenes' Check scene, the part that looks at the rendered picture (studio-seen.mjs). No AI.
+  //   POST /studio/seen  { scene, playerBase } → { issues: [{ kind, severity, t, layerId, message }] }
+  if (u.pathname === '/studio/seen') {
+    if (!studioOriginAllowed(req.headers.origin || '')) { json(res, 403, { error: 'Only Unyson+ Kinetic Scenes may use this.' }); return; }
+    if (req.method !== 'POST') { json(res, 405, { error: 'POST only.' }); return; }
+    import('./studio-director.mjs')
+      .then(async (d) => {
+        const body = await readJson(req, 600 * 1024 * 1024);
+        if (!body.scene || body.scene.format !== 'unysonplus-scene') return json(res, 400, { error: 'Send a scene.' });
+        return json(res, 200, { ok: true, issues: await d.seeScene(body) });
+      })
+      .catch((e) => json(res, e.code === 400 ? 400 : 500, { error: e.message }));
+    return;
+  }
+
   // Kinetic Scenes' "Split into layers" (studio-split.mjs): a picture into stacked transparent layers.
   //   GET  /studio/split  → { engine: 'fal' | 'local-hq' | 'local', fal, localModel, localHq }
   //   POST /studio/split  { src, layers?, prompt? } → { engine, layers: [{ name, src }] } (bottom to top)

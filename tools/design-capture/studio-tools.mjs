@@ -110,8 +110,9 @@ export async function checkScene(scene, opts = {}) {
 async function checkLocal(scene, opts) {
   try {
     // Also measures the rendered layout at the moments each part has landed (words on words, ticks far from
-    // their words, uneven or off-centre lists, words crossing a panel): things the scene file alone can't show.
-    const r = await renderStills({ scene, playerBase: await playerBase(opts.player), times: 'settled' });
+    // their words, uneven or off-centre lists, words crossing a panel), and what a viewer can really see (words too
+    // faint or hidden, timing promises): things the scene file alone can't show. `quick` leaves the second part out.
+    const r = await renderStills({ scene, playerBase: await playerBase(opts.player), times: 'settled', seen: !opts.quick });
     rmSync(r.dir, { recursive: true, force: true });
     const errors = r.issues.filter((i) => i.startsWith('error'));
     return { ok: !errors.length, errors: [], issues: [...r.issues, ...(r.layout || []).map((l) => `layout ${l}`), ...spokenCaptionIssues(scene)] };

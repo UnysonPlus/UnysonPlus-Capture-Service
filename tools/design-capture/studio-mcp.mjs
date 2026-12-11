@@ -30,10 +30,10 @@ const player = { player: { type: 'string', description: 'Optional player address
 const TOOLS = [
   {
     name: 'scene_check',
-    description: 'Validate a Kinetic Scenes scene file and run the Studio\'s Check scene (readability, overlaps, timing, motion craft). Run it after every edit.',
-    inputSchema: { type: 'object', properties: { ...sceneArg, ...player }, required: [] },
+    description: 'Validate a Kinetic Scenes scene file and run the Studio\'s Check scene (readability, overlaps, timing, motion craft), then measure the rendered picture: words too faint or hidden behind something, a word alone on its last line, and every layer\'s timing promise (its "expect": inBy, hold, goneBy, inFrame). Run it after every edit. Takes about 10 to 40 seconds; quick: true leaves the picture out.',
+    inputSchema: { type: 'object', properties: { ...sceneArg, ...player, quick: { type: 'boolean', description: 'Skip measuring the rendered picture (faster).' } }, required: [] },
     run: async (a) => {
-      const r = await tools.checkScene(sceneOf(a), { player: a.player });
+      const r = await tools.checkScene(sceneOf(a), { player: a.player, quick: !!a.quick });
       return [text(r.errors.length ? `Can't be played:\n- ${r.errors.join('\n- ')}` : r.issues.length ? `${r.issues.length} issue(s):\n- ${r.issues.join('\n- ')}` : 'No issues.')];
     },
   },

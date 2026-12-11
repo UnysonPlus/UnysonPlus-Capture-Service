@@ -3,7 +3,7 @@
 // Kinetic Scenes from the command line: check, outline, frames, video and audio analysis for a scene file,
 // so an agent (or a person) can work on scenes without the Studio open. See studio-tools.mjs.
 //
-//   node studio-cli.mjs check <scene.json>
+//   node studio-cli.mjs check <scene.json> [--quick]
 //   node studio-cli.mjs inspect <scene.json>
 //   node studio-cli.mjs stills <scene.json> [--times 1.2,3.5] [--out folder] [--width 1280]
 //   node studio-cli.mjs render <scene.json> [--out video.mp4] [--width 1920 --height 1080] [--fps 30] [--format mp4|webm|mov]
@@ -43,7 +43,7 @@ import { analyseBeats, checkScene, inspectScene, loadScene, renderScene, sceneSt
 
 const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
 
-  check <scene.json>        Validate the scene and run Check scene
+  check <scene.json>        Validate the scene, run Check scene and look at the rendered picture (--quick: no rendering)
   inspect <scene.json>      Outline: stage, layers and clips in time, sound, key moments
   stills <scene.json>       A frame of each part once it has landed (or --times 1,2.5) as JPEGs in --out, with the layout measured on each
   render <scene.json>       A video (--out, --width, --height, --fps, --format mp4|webm|mov); needs ffmpeg
@@ -210,7 +210,7 @@ async function main() {
   if (NEEDS_FFMPEG.has(cmd)) requireFfmpeg(`"${cmd}"`);
   switch (cmd) {
     case 'check': {
-      const r = await checkScene(loadScene(file), { player: a.player });
+      const r = await checkScene(loadScene(file), { player: a.player, quick: !!a.quick });
       print(r.errors.length
         ? `Can't be played:\n${r.errors.map((e) => `  - ${e}`).join('\n')}`
         : r.issues.length ? `${r.issues.length} issue(s):\n${r.issues.map((i) => `  - ${i}`).join('\n')}` : 'No issues.', r);
