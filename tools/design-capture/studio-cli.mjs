@@ -8,6 +8,7 @@
 //   node studio-cli.mjs stills <scene.json> [--times 1.2,3.5] [--out folder] [--width 1280]
 //   node studio-cli.mjs render <scene.json> [--out video.mp4] [--width 1920 --height 1080] [--fps 30] [--format mp4|webm|mov]
 //                              [--transparent] [--composite] [--cover]
+//   node studio-cli.mjs line-chart <scene.json> --data "Jan 12; Feb 18; Mar 15" [--data-file numbers.txt] [--title T] [--prefix $] [--suffix k] [--at 0] [--seconds 4] [--window 6] [--out file]
 //   node studio-cli.mjs review <scene.json> [--brief "point; point" | --brief-file brief.txt] [--out folder]
 //   node studio-cli.mjs timeline <scene.json> [--from 0 --to 10] [--frames 8] [--out timeline.png]
 //   node studio-cli.mjs cut-check <video.mp4> [--scene scene.json]
@@ -51,6 +52,8 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
                             --transparent: see-through (WebM or ProRes .mov), --composite: keep reference footage,
                             --cover: also save the still frame as a PNG
                             --blur [n]: motion blur, n sub-frames a frame (default 8; n times the work)
+  line-chart <scene.json>   Adds a line chart that draws itself from --data / --data-file (label value a line),
+                            a dot riding its tip, values popping up as it reaches them; --window N points across.
   review <scene.json>       A fuller review in --out (default review/ beside the scene): a storyboard of 16 frames, close-ups
                             of the fastest moves, and a frame for each point of the brief (--brief "a; b" or --brief-file,
                             one point a line) at the moment it is shown or said; points the scene leaves out are reported
@@ -234,6 +237,16 @@ async function main() {
       const times = typeof a.times === 'string' ? a.times.split(',').map(Number) : undefined;
       const r = await sceneStills(loadScene(file), { times, out: a.out, width: +a.width || undefined, player: a.player });
       print(`${r.files.map((f) => `${f.t}s  ${f.file}`).join('\n')}${r.layout.length ? `\n\nLayout (measured on these frames):\n${r.layout.map((l) => `  - ${l}`).join('\n')}` : '\n\nLayout: no problems measured.'}${r.issues.length ? `\n\nCheck scene: ${r.issues.length} issue(s) (run check to list them)` : ''}`, r);
+      return 0;
+    }
+    case 'line-chart': {
+      const { addLineChart, parseChartData } = await import('./studio-linechart.mjs');
+      const { readFileSync, writeFileSync } = await import('node:fs');
+      const data = a['data-file'] ? readFileSync(a['data-file'], 'utf8') : String(a.data || '').replace(/\\n|;\s*/g, '\n');
+      const num = (k) => (a[k] !== undefined ? +a[k] : undefined);
+      const r = addLineChart(loadScene(file), { points: parseChartData(data), title: a.title, prefix: a.prefix, suffix: a.suffix, color: a.color, at: num('at'), seconds: num('seconds'), window: num('window'), fromZero: !!a['from-zero'] });
+      writeFileSync(a.out || file, JSON.stringify(r.scene, null, 2));
+      print(`Line chart "${r.chart.layer.id}": the line reaches its points at ${r.chart.times.join(', ')} s and settles by ${r.chart.end} s${r.chart.follows ? '; the view follows the tip' : ''}. Saved ${a.out || file}.`, r.chart);
       return 0;
     }
     case 'review': {
