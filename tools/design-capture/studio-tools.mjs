@@ -45,7 +45,7 @@ export function loadScene(input) {
  * Footage, pictures and sound given as local files (a path, relative to the scene file) are served from a small web
  * server that allows seeking, for as long as `fn` runs; the browser that renders the scene cannot read files itself.
  */
-async function withLocalMedia(scene, fn) {
+export async function withLocalMedia(scene, fn) {
   const base = scene.__base || process.cwd();
   const files = new Map();
   const local = (src) => typeof src === 'string' && src && !/^(https?:|data:|blob:|sfx:|brand:)/i.test(src);

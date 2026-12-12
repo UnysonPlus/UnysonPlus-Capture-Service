@@ -8,6 +8,7 @@
 //   node studio-cli.mjs stills <scene.json> [--times 1.2,3.5] [--out folder] [--width 1280]
 //   node studio-cli.mjs render <scene.json> [--out video.mp4] [--width 1920 --height 1080] [--fps 30] [--format mp4|webm|mov]
 //                              [--transparent] [--composite] [--cover]
+//   node studio-cli.mjs review <scene.json> [--brief "point; point" | --brief-file brief.txt] [--out folder]
 //   node studio-cli.mjs timeline <scene.json> [--from 0 --to 10] [--frames 8] [--out timeline.png]
 //   node studio-cli.mjs cut-check <video.mp4> [--scene scene.json]
 //   node studio-cli.mjs cleanup <clip.mp4|wav> [--out file] [--max-pause 0.6] [--keep-pause 0.25] [--no-fillers]
@@ -50,6 +51,9 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
                             --transparent: see-through (WebM or ProRes .mov), --composite: keep reference footage,
                             --cover: also save the still frame as a PNG
                             --blur [n]: motion blur, n sub-frames a frame (default 8; n times the work)
+  review <scene.json>       A fuller review in --out (default review/ beside the scene): a storyboard of 16 frames, close-ups
+                            of the fastest moves, and a frame for each point of the brief (--brief "a; b" or --brief-file,
+                            one point a line) at the moment it is shown or said; points the scene leaves out are reported
   timeline <scene.json>     One picture of a stretch (--from, --to): frames, the sound wave, every spoken word at its time
                             (pauses inside a phrase in red) and the words on screen as bars (--out timeline.png)
   cut-check <video>         The finished video checked like an editor would (--scene for the narration):
@@ -231,6 +235,20 @@ async function main() {
       const r = await sceneStills(loadScene(file), { times, out: a.out, width: +a.width || undefined, player: a.player });
       print(`${r.files.map((f) => `${f.t}s  ${f.file}`).join('\n')}${r.layout.length ? `\n\nLayout (measured on these frames):\n${r.layout.map((l) => `  - ${l}`).join('\n')}` : '\n\nLayout: no problems measured.'}${r.issues.length ? `\n\nCheck scene: ${r.issues.length} issue(s) (run check to list them)` : ''}`, r);
       return 0;
+    }
+    case 'review': {
+      const { sceneReview } = await import('./studio-review.mjs');
+      const { readFileSync } = await import('node:fs');
+      const { dirname, join, resolve } = await import('node:path');
+      const brief = a['brief-file'] ? readFileSync(a['brief-file'], 'utf8') : a.brief;
+      const r = await sceneReview(loadScene(file), { brief, out: a.out || join(dirname(resolve(file)), 'review'), width: +a.width || undefined, player: a.player });
+      print([`Storyboard: ${r.storyboard}`, '',
+        'Fastest moves:', ...(r.fast.length ? r.fast.map((f) => `  ${f.at}s  ${f.name} (${f.speed} screen diagonals/s)  ${f.file}`) : ['  nothing moves fast']), '',
+        'The brief:', ...(r.points.length ? r.points.map((p) => `  ${p.shown ? `shown ${p.shown.at}s` : p.said ? `said ${p.said.at}s` : 'MISSING'}  ${p.point}${p.file ? `  ${p.file}` : ''}`) : ['  no brief given (--brief)']),
+        ...(r.findings.length ? ['', ...r.findings.map((f) => `${f.severity}: ${f.message}`)] : []),
+        ...(r.layout.length ? ['', 'Layout (on the brief frames):', ...r.layout.map((l) => `  - ${l}`)] : []),
+        '', `Report: ${r.report}`].join('\n'), r);
+      return r.findings.some((f) => f.severity === 'warn') ? 1 : 0;
     }
     case 'render': {
       const r = await renderScene(loadScene(file), {

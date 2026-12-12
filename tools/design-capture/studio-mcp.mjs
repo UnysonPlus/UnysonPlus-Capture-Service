@@ -66,6 +66,30 @@ const TOOLS = [
     },
   },
   {
+    name: 'scene_review',
+    description: 'A fuller review of a scene before handing it over, in one call: a storyboard (16 frames across the whole scene on one sheet), close-ups of its fastest moves (the frame where each layer moves fastest, cropped round it and enlarged, where a smear or words too fast to read show), and one frame for each point of the brief at the moment the scene shows or says it. Give the brief as points (the request\'s must-haves: the product, the offer, the price, the call to action): a point the scene never shows or says is a warning, one only said (never on screen) a note. Look at every picture it returns.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...sceneArg, ...player,
+        brief: { type: 'array', items: { type: 'string' }, description: 'The points the scene must make, one a line (e.g. "Free shipping over $50", "Order by Friday").' },
+        out: { type: 'string', description: 'Folder for storyboard.jpg, fast-N.jpg, point-N.jpg and review.md (default: a "review" folder next to the scene).' },
+      },
+      required: [],
+    },
+    run: async (a) => {
+      const { sceneReview } = await import('./studio-review.mjs');
+      const r = await sceneReview(sceneOf(a), { brief: a.brief, out: a.out || `${dirOf(a)}/review`, player: a.player });
+      const img = (f) => ({ type: 'image', mimeType: 'image/jpeg', data: readFileSync(f).toString('base64') });
+      return [
+        text(readFileSync(r.report, 'utf8')),
+        text('Storyboard'), img(r.storyboard),
+        ...r.fast.flatMap((f) => [text(`Fastest move: ${f.name} at ${f.at} s`), img(f.file)]),
+        ...r.points.filter((p) => p.file).slice(0, 8).flatMap((p) => [text(`Brief point "${p.point}" at ${p.at} s`), img(p.file)]),
+      ];
+    },
+  },
+  {
     name: 'scene_timeline',
     description: 'One picture of a stretch of a scene (from, to in seconds): a strip of frames, the sound wave (voice and music apart), every spoken word at its time with pauses inside a phrase in red, and the words on screen as bars. Use it to place cuts, captions and narration, and to see whether subtitles match the voice, instead of pulling many frames.',
     inputSchema: { type: 'object', properties: { ...sceneArg, ...player, from: { type: 'number' }, to: { type: 'number' }, frames: { type: 'number', description: 'Frames in the strip (3 to 16).' }, out: { type: 'string', description: 'Where to keep the PNG (default: timeline.png next to the scene).' } }, required: [] },
