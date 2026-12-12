@@ -6,6 +6,8 @@
  *            too close in colour to what is behind them (a photo, footage, a gradient) and words hidden behind another
  *            layer are both found, whatever draws the background.
  *   orphans  A headline that wraps and leaves one short word alone on its last line.
+ *   clipped  Letters cut off by a clip round them (a Rise word mask, a box that hides its overflow): accents on capitals,
+ *            the tails of g and y, as tight line heights and translations bring.
  *   promises A layer's `expect` (on screen by, held for, gone by, inside the picture), followed through the whole scene.
  *   looks    A video's picture with its words hidden, sampled through the scene: a stretch where it hardly changes, and a
  *            scene whose beats nearly all look the same (the same wall, only the words change).
@@ -116,6 +118,38 @@ function wordsInPage(ids) {
     memo.set(key, n / 255);
     return n / 255;
   };
+  // How far the word's ink reaches past the tightest clip around it (a Rise word mask, a box that hides its overflow):
+  // [px cut at the top, px cut at the bottom, what cuts it]. The ink comes from the font's own glyph bounds at the
+  // word's baseline, found with a zero-size probe.
+  const clipCut = (leaf, text, font, scale) => {
+    g.font = font;
+    const m = g.measureText(text);
+    const probe = document.createElement('span');
+    probe.style.cssText = 'display:inline-block;width:0;height:0;vertical-align:baseline;padding:0;margin:0;border:0';
+    leaf.appendChild(probe);
+    const base = probe.getBoundingClientRect().bottom;
+    probe.remove();
+    const top = base - m.actualBoundingBoxAscent * scale, bottom = base + m.actualBoundingBoxDescent * scale;
+    let cTop = -Infinity, cBottom = Infinity, byTop = '', byBottom = '';
+    for (let e = leaf; e && !e.classList.contains('upw-stage'); e = e.parentElement) {
+      const c = getComputedStyle(e), r = e.getBoundingClientRect(), k = e.offsetHeight ? r.height / e.offsetHeight : 1;
+      const what = c.clipPath !== 'none' && e.classList.contains('upw-w') ? 'mask' : 'box';
+      let lo = null, hi = null;
+      if (c.overflowY !== 'visible' && e !== leaf) { lo = r.top; hi = r.bottom; }
+      const ins = /^inset\(([^)]*)\)/.exec(c.clipPath);
+      if (ins) {
+        const v = ins[1].split(/\s+round\s+/)[0].trim().split(/\s+/).map((s) => {
+          const n = parseFloat(s);
+          return s.endsWith('em') ? n * parseFloat(c.fontSize) * k : s.endsWith('%') ? (n / 100) * r.height : n * k;
+        });
+        const t0 = r.top + v[0], b0 = r.bottom - (v[2] ?? v[0]);
+        lo = lo === null ? t0 : Math.max(lo, t0); hi = hi === null ? b0 : Math.min(hi, b0);
+      }
+      if (lo !== null && lo > cTop) { cTop = lo; byTop = what; }
+      if (hi !== null && hi < cBottom) { cBottom = hi; byBottom = what; }
+    }
+    return [Math.max(0, cTop - top), Math.max(0, bottom - cBottom), byTop, byBottom];
+  };
   const add = (el, host, leaf, id) => {
     let text = (leaf.textContent || '').trim();
     if (text.replace(/[^\p{L}\p{N}]/gu, '').length < 2) return;
@@ -135,6 +169,7 @@ function wordsInPage(ids) {
       id, text, box: [r.left, r.top, r.right, r.bottom], size: px * scale,
       color: m && !painted && Number(m[4] ?? 1) >= 0.6 ? [Number(m[1]), Number(m[2]), Number(m[3])] : null,
       ink: ink(`${cs.fontStyle} ${cs.fontWeight} ${px}px ${cs.fontFamily}`, text) * scale * scale,
+      cut: clipCut(leaf, text, `${cs.fontStyle} ${cs.fontWeight} ${px}px ${cs.fontFamily}`, scale),
     });
   };
   const orphans = {};
@@ -205,6 +240,26 @@ export function wordSeen(w, A, B) {
 }
 
 /** The fewest moments that see every stretch: [from, to] windows, each needing one photo inside it. */
+/**
+ * A word whose letters are cut off by a clip (w.cut: [px at the top, px at the bottom, what cuts the top, the bottom]).
+ * Returns null, or { severity, edge, part, by, share } for the worse edge: a cut under 4% of the letter size (or 1.5 px)
+ * is anti-aliasing, not a cut; from 8% it is plain to see.
+ */
+export function clipFinding(w) {
+  if (!w?.cut) return null;
+  const [top, bottom, byTop, byBottom] = w.cut;
+  const tol = Math.max(1.5, w.size * 0.04);
+  const edge = top - tol >= bottom - tol ? 'top' : 'bottom';
+  const px = edge === 'top' ? top : bottom;
+  if (px <= tol) return null;
+  const marks = [...String(w.text).normalize('NFD')].filter((c) => /\p{M}/u.test(c));
+  const below = /[\u0316-\u0333\u0339-\u033c\u0345\u0347-\u0349\u034d\u034e\u0353-\u0356\u0359\u035a]/u;
+  const part = edge === 'top'
+    ? (marks.some((c) => !below.test(c)) ? 'the accents' : 'the tops of the letters')
+    : (marks.some((c) => below.test(c)) ? 'the marks under the letters' : 'the tails of letters such as g, p and y');
+  return { severity: px >= w.size * 0.08 ? 'warn' : 'info', edge, part, by: edge === 'top' ? byTop : byBottom, share: px / w.size };
+}
+
 export function pickMoments(windows, max = MAX_SHOTS) {
   const out = [];
   for (const [a, b] of [...windows].sort((x, y) => x[1] - y[1])) {
@@ -252,7 +307,7 @@ export function promiseIssues(layers, rows, step, duration, h, nameOf) {
 
 /**
  * Measures a scene already mounted in a page (studio-render's pageHtml: window.P). Returns
- * [{ kind: 'contrast' | 'hidden' | 'orphan' | 'expect' | 'look' | 'font', severity, t, layerId?, message }].
+ * [{ kind: 'contrast' | 'hidden' | 'orphan' | 'clipped' | 'expect' | 'look' | 'font', severity, t, layerId?, message }].
  */
 export async function seenIssues(page, scene, opts = {}) {
   const bps = scene.stage?.breakpoints || [];
@@ -315,6 +370,7 @@ async function measureShape(page, scene, { width, height, max }) {
     }
   }
   const worst = new Map(); // layer → its worst find
+  const cuts = new Map(); // layer → its worst cut-off letters
   for (const t of pickMoments(windows.map(([a, b]) => [r2(a), r2(b)]), max)) {
     await page.evaluate(async (s) => { window.P.seek(s); if (window.P.settle) await window.P.settle(); }, t);
     const ok = await page.waitForFunction(() => [...document.querySelectorAll('video')].every((v) => !v.seeking && v.readyState >= 2), null, { timeout: 4000 }).then(() => true).catch(() => false);
@@ -334,6 +390,8 @@ async function measureShape(page, scene, { width, height, max }) {
     await page.evaluate(() => document.getElementById('upw-seen-off')?.remove());
     for (const w of words) {
       if (w.box[2] < 2 || w.box[0] > width - 2 || w.box[3] < 2 || w.box[1] > height - 2) continue; // off the stage: the layout check's
+      const cut = clipFinding(w);
+      if (cut && (!cuts.has(w.id) || cut.share > cuts.get(w.id).share)) cuts.set(w.id, { ...cut, t, word: w.text, of: words.filter((o) => o.id === w.id).length });
       const s = wordSeen(w, A, B);
       if (!s) continue;
       const large = w.size >= short * 0.035;
@@ -347,6 +405,14 @@ async function measureShape(page, scene, { width, height, max }) {
       const words2 = words.filter((o) => o.id === w.id).length;
       if (!was || find.bad > was.bad) worst.set(w.id, { ...find, t, word: w.text, of: words2, contrast: s.contrast, large });
     }
+  }
+  for (const [id, c] of cuts) {
+    const l = byId.get(id);
+    const which = c.of > 1 || l.type === 'captions' ? `"${c.word}" in ${nameOf(l)}` : nameOf(l);
+    const fix = c.by === 'mask'
+      ? `the Rise's word mask leaves little room ${c.edge === 'top' ? 'above' : 'below'} the line. Give the text more line height, or set the Rise's mask off (params.mask: false).`
+      : `the box it sits in hides what overflows. Make the box taller, the text smaller, or the line height larger.`;
+    issues.push({ kind: 'clipped', severity: c.severity, t: c.t, layerId: id, message: `${c.part[0].toUpperCase()}${c.part.slice(1)} in ${which} are cut off (about ${Math.round(c.share * 100)}% of the letter size): ${fix}` });
   }
   for (const [id, f] of worst) {
     const l = byId.get(id);
