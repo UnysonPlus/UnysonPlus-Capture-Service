@@ -13,6 +13,8 @@
  *            scene whose beats nearly all look the same (the same wall, only the words change).
  *   fonts    Every font a text asks for: its file loaded, the weight exists, and each letter is drawn from it (not from a
  *            fallback because the font has no glyph for it, as happens with a translation).
+ *   cost     The scene played live, every frame timed: stretches that cannot keep the screen's pace (a web scene's
+ *            visitors see them stutter; a video's preview stutters and its export is slower), and the layer to blame.
  *   webgl    Shaders that do not compile or link, WebGL refused or lost, layers the player could not build: each one a
  *            layer that is silently blank (needs the page made with glWatchHtml).
  *
@@ -309,7 +311,7 @@ export function promiseIssues(layers, rows, step, duration, h, nameOf) {
 
 /**
  * Measures a scene already mounted in a page (studio-render's pageHtml: window.P). Returns
- * [{ kind: 'contrast' | 'hidden' | 'orphan' | 'clipped' | 'expect' | 'look' | 'font' | 'webgl', severity, t, layerId?, message }].
+ * [{ kind: 'contrast' | 'hidden' | 'orphan' | 'clipped' | 'expect' | 'look' | 'font' | 'webgl' | 'cost', severity, t, layerId?, message }].
  */
 export async function seenIssues(page, scene, opts = {}) {
   const bps = scene.stage?.breakpoints || [];
@@ -322,6 +324,8 @@ export async function seenIssues(page, scene, opts = {}) {
     const width = narrow ? Math.min(420, bps.map((b) => b.minWidth || 0).filter(Boolean).sort((a, b) => a - b)[0] ? Math.max(360, Math.min(...bps.map((b) => b.minWidth || 0).filter(Boolean)) - 1) : 420) : Math.round(aspect >= 1 ? Math.min(1280, Math.max(720 * aspect, (bp?.minWidth || 0) + 1)) : 720);
     const part = await measureShape(page, scene, { width, height: Math.round(width / aspect), max: narrow ? 12 : MAX_SHOTS, ...opts });
     const where = narrow ? ` (${bp.label || bp.id} layout)` : '';
+    // Measured at this shape's own size, before the picture pace shrinks the window.
+    if (!narrow && opts.cost !== false) found.push(...(await costIssues(page, scene).catch((e) => { console.error(`[studio-seen] cost: ${e.message}`); return []; })));
     for (const i of part) if (!found.some((f) => f.kind === i.kind && f.layerId === i.layerId && f.word === i.word)) found.push({ ...i, message: where ? i.message.replace(/([.]?)$/, `${where}$1`) : i.message });
     if (!narrow && scene.mode === 'video' && opts.looks !== false) found.push(...(await lookIssues(page, scene, { aspect }).catch((e) => { console.error(`[studio-seen] looks: ${e.message}`); return []; })));
   }
@@ -668,6 +672,108 @@ async function fontIssues(page, scene) {
   return fontFindings(groups, { nameOf, startOf: (id) => r2(Number(byId.get(id)?.start) || 0) });
 }
 
+/* ------------------------------------------------------------------ cost */
+
+/**
+ * Plays the scene live from `from` for `secs` seconds and times every frame: [[scene time, ms since the last frame,
+ * buffering]]. Runs in the page. With idle: true it only times frames with the scene paused (the screen's own pace).
+ */
+function playInPage({ from, secs, idle }) {
+  const P = window.P;
+  return new Promise((done) => {
+    const out = [];
+    let last = 0, t0 = 0;
+    if (!idle) { P.seek(from); P.play(); }
+    const tick = (now) => {
+      if (!t0) { t0 = now; last = now; requestAnimationFrame(tick); return; }
+      out.push([Math.round(P.time * 100) / 100, now - last, P.buffering != null]);
+      last = now;
+      if (!idle && P.waiting) P.next();
+      const over = now - t0 > secs * 1000 || (!idle && !P.playing && !P.waiting && P.buffering == null);
+      if (over) { if (!idle) P.pause(); done(out); return; }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+}
+
+/**
+ * Stretches of a live play where frames take too long. Pure, so it can be tested. frames: [[t, ms, buffering]];
+ * base: the screen's own frame time. A second of scene time whose average frame takes 1.5 x base or more is heavy
+ * (2 x base: the frame rate is halved, it visibly stutters). Neighbouring heavy seconds are joined. Returns
+ * [{ from, to, ms, fps, severe }], the worst first.
+ */
+export function costStretches(frames, base) {
+  const secs = new Map();
+  for (const [t, ms, buffering] of frames) {
+    if (buffering || ms > 1000) continue; // waiting for pictures or sound, or the tab paused: not drawing
+    const s = Math.floor(t);
+    const v = secs.get(s) || { n: 0, ms: 0 };
+    v.n++; v.ms += ms;
+    secs.set(s, v);
+  }
+  const heavy = [...secs.entries()].filter(([, v]) => v.n >= 5 && v.ms / v.n >= base * 1.5).sort((a, b) => a[0] - b[0]);
+  const out = [];
+  for (const [s, v] of heavy) {
+    const prev = out[out.length - 1];
+    if (prev && s === prev.to) { prev.to = s + 1; prev.n += v.n; prev.sum += v.ms; } else out.push({ from: s, to: s + 1, n: v.n, sum: v.ms });
+  }
+  return out.map((o) => { const ms = o.sum / o.n; return { from: o.from, to: o.to, ms: Math.round(ms * 10) / 10, fps: Math.round(1000 / ms), severe: ms >= base * 2 }; })
+    .sort((a, b) => b.ms - a.ms);
+}
+
+/**
+ * Plays the scene live and reports where it cannot keep up. A web scene plays live for its visitors, on phones
+ * slower than this computer, so a heavy stretch is a warning when it halves the frame rate here and a note when it
+ * takes half again the time. A video is rendered frame by frame, so its file never stutters: a heavy stretch only
+ * makes the Studio's preview stutter and the export slower, a note. The layer to blame is found by playing the
+ * worst stretch again with each layer on screen then taken out in turn.
+ */
+async function costIssues(page, scene) {
+  const gpu = await page.evaluate(() => { try { const g = document.createElement('canvas').getContext('webgl'); const d = g && g.getExtension('WEBGL_debug_renderer_info'); return d ? String(g.getParameter(d.UNMASKED_RENDERER_WEBGL)) : ''; } catch (e) { return ''; } });
+  if (!gpu || /swiftshader|software|llvmpipe|basic render/i.test(gpu)) return []; // no graphics card: every frame looks slow
+  const duration = Number(scene.duration) || 6;
+  const video = scene.mode === 'video';
+  // A web scene is played through (up to 30 s); a video in up to eight 2-second pieces spread over it.
+  const pieces = video ? Array.from({ length: Math.min(8, Math.max(1, Math.floor(duration / 4))) }, (_, i, a) => [r2((duration / a.length) * i), Math.min(2, duration)]) : [[0, Math.min(30, duration)]];
+  const idle = await page.evaluate(playInPage, { secs: 0.6, idle: true });
+  // The budget is 60 frames a second (most visitors' screens), or the screen's own pace when it is slower.
+  const base = Math.max(1000 / 60, quantile(idle.map((f) => f[1]), 0.5) || 0);
+  const frames = [];
+  for (const [from, secs] of pieces) {
+    await page.evaluate(async (s) => { window.P.seek(s); if (window.P.settle) await window.P.settle(); }, from);
+    frames.push(...(await page.evaluate(playInPage, { from, secs })).slice(3)); // the first frames after a seek pay for it
+  }
+  await page.evaluate(() => { window.P.pause(); });
+  const stretches = costStretches(frames, base).filter((s) => !video || s.severe).slice(0, 3);
+  if (!stretches.length) return [];
+  const layers = flat(scene.layers);
+  const nameOf = (l) => (l.name && l.name !== l.id ? l.name : l.type === 'text' ? `"${String(l.text).split('\n')[0].slice(0, 30)}"` : `the ${l.type} layer "${l.id}"`);
+  // Which layer costs it: the worst stretch again, with each top-level layer on screen then taken out in turn.
+  const w = stretches[0], span = Math.min(2, w.to - w.from);
+  const on = (scene.layers || []).filter((l) => (Number(l.start) || 0) < w.to && (l.end ?? duration) > w.from && !l.hidden).slice(0, 8);
+  const timeIt = async () => { await page.evaluate(async (s) => { window.P.seek(s); if (window.P.settle) await window.P.settle(); }, w.from); const f = (await page.evaluate(playInPage, { from: w.from, secs: span })).slice(3).filter((x) => !x[2] && x[1] < 1000); await page.evaluate(() => window.P.pause()); return f.length ? f.reduce((a, x) => a + x[1], 0) / f.length : 0; };
+  const full = await timeIt();
+  let blame = null;
+  if (on.length > 1) for (const l of on) {
+    await page.evaluate((id) => { const s = document.createElement('style'); s.id = 'upw-cost-off'; s.textContent = `[data-layer="${CSS.escape(id)}"]{display:none!important}`; document.head.appendChild(s); }, l.id);
+    const ms = await timeIt().finally(() => page.evaluate(() => document.getElementById('upw-cost-off')?.remove()));
+    if (ms && full && ms <= full * 0.75 && (!blame || ms < blame.ms)) blame = { l, ms };
+  }
+  const issues = [];
+  for (const [n, s] of stretches.entries()) {
+    const when = s.to - s.from >= duration - 0.5 ? 'all through the scene' : `from ${s.from} s to ${s.to} s`;
+    const who = n === 0 && blame ? ` Most of it is ${nameOf(blame.l)}: without it a frame takes ${Math.round(blame.ms)} ms. Lighten it (smaller, fewer effects or particles, less blur) or keep it off screen there.` : n === 0 ? ' No single layer is to blame: it is everything on screen together. Take something out or lighten the effects there.' : '';
+    issues.push({
+      kind: 'cost', severity: video ? 'info' : s.severe ? 'warn' : 'info', t: s.from, ...(n === 0 && blame ? { layerId: blame.l.id } : {}),
+      message: video
+        ? `The scene is heavy to draw ${when} (${s.fps} frames a second here, ${s.ms} ms a frame). The video itself is fine, as it is rendered frame by frame, but the preview stutters there and the export takes longer.${who}`
+        : `The scene ${s.severe ? 'stutters' : 'is heavy to draw'} ${when}: ${s.fps} frames a second on this computer (${s.ms} ms a frame; smooth is ${Math.round(base * 10) / 10} ms)${s.severe ? '' : ', so a phone is likely to stutter there'}.${who}`,
+    });
+  }
+  return issues;
+}
+
 /* ------------------------------------------------------------------ WebGL */
 
 /**
@@ -750,8 +856,8 @@ function tidy(issues) {
   for (const i of issues.sort((a, b) => (a.severity === b.severity ? a.t - b.t : a.severity === 'warn' ? -1 : 1))) {
     const key = `${i.kind}:${i.severity}`;
     count[key] = (count[key] || 0) + 1;
-    if (i.kind === 'expect' || i.kind === 'look' || i.kind === 'font' || i.kind === 'webgl' || count[key] <= 5) out.push(i);
+    if (i.kind === 'expect' || i.kind === 'look' || i.kind === 'font' || i.kind === 'webgl' || i.kind === 'cost' || count[key] <= 5) out.push(i);
   }
-  for (const [key, n] of Object.entries(count)) if (!key.startsWith('expect') && !key.startsWith('look') && !key.startsWith('font') && !key.startsWith('webgl') && n > 5) { const last = out.filter((i) => `${i.kind}:${i.severity}` === key).pop(); last.message += ` (and ${n - 5} more like this)`; }
+  for (const [key, n] of Object.entries(count)) if (!key.startsWith('expect') && !key.startsWith('look') && !key.startsWith('font') && !key.startsWith('webgl') && !key.startsWith('cost') && n > 5) { const last = out.filter((i) => `${i.kind}:${i.severity}` === key).pop(); last.message += ` (and ${n - 5} more like this)`; }
   return out;
 }
