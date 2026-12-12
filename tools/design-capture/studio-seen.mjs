@@ -7,6 +7,10 @@
  *            layer are both found, whatever draws the background.
  *   orphans  A headline that wraps and leaves one short word alone on its last line.
  *   promises A layer's `expect` (on screen by, held for, gone by, inside the picture), followed through the whole scene.
+ *   looks    A video's picture with its words hidden, sampled through the scene: a stretch where it hardly changes, and a
+ *            scene whose beats nearly all look the same (the same wall, only the words change).
+ *   fonts    Every font a text asks for: its file loaded, the weight exists, and each letter is drawn from it (not from a
+ *            fallback because the font has no glyph for it, as happens with a translation).
  *
  * The moments photographed are chosen from a sweep of the scene, so every text is seen while it is fully up.
  */
@@ -248,7 +252,7 @@ export function promiseIssues(layers, rows, step, duration, h, nameOf) {
 
 /**
  * Measures a scene already mounted in a page (studio-render's pageHtml: window.P). Returns
- * [{ kind: 'contrast' | 'hidden' | 'orphan' | 'expect', severity, t, layerId, message }].
+ * [{ kind: 'contrast' | 'hidden' | 'orphan' | 'expect' | 'look' | 'font', severity, t, layerId?, message }].
  */
 export async function seenIssues(page, scene, opts = {}) {
   const bps = scene.stage?.breakpoints || [];
@@ -262,7 +266,9 @@ export async function seenIssues(page, scene, opts = {}) {
     const part = await measureShape(page, scene, { width, height: Math.round(width / aspect), max: narrow ? 12 : MAX_SHOTS, ...opts });
     const where = narrow ? ` (${bp.label || bp.id} layout)` : '';
     for (const i of part) if (!found.some((f) => f.kind === i.kind && f.layerId === i.layerId && f.word === i.word)) found.push({ ...i, message: where ? i.message.replace(/([.]?)$/, `${where}$1`) : i.message });
+    if (!narrow && scene.mode === 'video' && opts.looks !== false) found.push(...(await lookIssues(page, scene, { aspect }).catch((e) => { console.error(`[studio-seen] looks: ${e.message}`); return []; })));
   }
+  if (opts.fonts !== false) found.push(...(await fontIssues(page, scene).catch((e) => { console.error(`[studio-seen] fonts: ${e.message}`); return []; })));
   return found;
 }
 
@@ -352,14 +358,254 @@ async function measureShape(page, scene, { width, height, max }) {
   return tidy(issues);
 }
 
+/* ------------------------------------------------------------------ looks */
+
+const LOOK_CUT = 0.075;   // this far from a look's first frame, the picture has become another look
+const LOOK_SAME = 0.06;   // two looks this close are the same picture shown again
+const LOOK_STILL = 0.008; // an average change per half second below this: nothing moves
+
+/** A picture as a small grid of average colours: [r, g, b, r, g, b, ...] over cols x rows cells. */
+export function lookOf(png, cols, rows) {
+  const out = new Float32Array(cols * rows * 3), n = new Uint32Array(cols * rows);
+  const { width: W, height: H, data } = png;
+  for (let y = 0; y < H; y += 2) {
+    const cy = Math.min(rows - 1, Math.floor((y * rows) / H));
+    for (let x = 0; x < W; x += 2) {
+      const c = cy * cols + Math.min(cols - 1, Math.floor((x * cols) / W)), i = (y * W + x) * 4;
+      out[c * 3] += data[i]; out[c * 3 + 1] += data[i + 1]; out[c * 3 + 2] += data[i + 2]; n[c]++;
+    }
+  }
+  for (let c = 0; c < n.length; c++) for (let k = 0; k < 3; k++) out[c * 3 + k] /= n[c] || 1;
+  return out;
+}
+
+/** How different two looks are: 0 the same, 1 black against white everywhere. */
+export function lookDistance(a, b) {
+  let d = 0;
+  for (let i = 0; i < a.length; i += 3) d += Math.hypot(a[i] - b[i], a[i + 1] - b[i + 1], a[i + 2] - b[i + 2]);
+  return d / (a.length / 3) / 441.7;
+}
+
+/** A new picture: the whole has moved far enough, or something big has come or gone (a photo over a fifth of the frame). */
+export function isNewLook(a, b) {
+  if (lookDistance(a, b) > LOOK_CUT) return true;
+  let big = 0;
+  for (let i = 0; i < a.length; i += 3) if (Math.hypot(a[i] - b[i], a[i + 1] - b[i + 1], a[i + 2] - b[i + 2]) > 66) big++;
+  return big / (a.length / 3) >= 0.12;
+}
+
+/**
+ * Looks over time ([{ t, look }], evenly spaced) → the issues: a stretch that hardly changes, and a scene whose beats
+ * nearly all look the same. Pure, so it can be tested without a browser.
+ */
+export function lookFindings(samples, step, duration) {
+  if (samples.length < 4) return [];
+  // Stretches: a new one starts when the picture has moved far enough from where the stretch began.
+  const runs = [];
+  for (const s of samples) {
+    const cur = runs[runs.length - 1];
+    if (cur && !isNewLook(s.look, cur.first)) { cur.move += lookDistance(s.look, cur.all[cur.all.length - 1]); cur.to = s.t; cur.all.push(s.look); }
+    else runs.push({ from: s.t, to: s.t, first: s.look, all: [s.look], move: 0 });
+  }
+  for (const r of runs) {
+    r.len = r.to - r.from + step;
+    r.still = r.move / Math.max(1, r.all.length - 1) < LOOK_STILL; // nothing moves but the words (footage and camera moves do)
+    r.mean = r.all[0].map((_, i) => r.all.reduce((a, l) => a + l[i], 0) / r.all.length);
+  }
+  const out = [];
+  const r1 = (n) => Math.round(n * 10) / 10;
+  // A long stretch: viewers of a short video expect the picture to change every few seconds.
+  // A still picture tires sooner than a moving shot (footage, a camera move), which gets longer.
+  // The closing stretch, when it is short enough to be an end card, is left alone: it is meant to hold.
+  const card = (x) => x === runs[runs.length - 1] && runs.length > 1 && x.to >= duration - 2 * step && x.len <= 10;
+  for (const r of runs.filter((x) => !card(x) && x.len >= (x.still ? 6 : 9)).sort((a, b) => b.len - a.len).slice(0, 3)) {
+    const span = `from ${r1(r.from)} s to ${r1(Math.min(duration, r.to + step))} s (${r1(r.len)} s)`;
+    out.push({ kind: 'look', severity: r.len >= (r.still ? 9 : 12) ? 'warn' : 'info', t: r2(r.from), message: r.still
+      ? `The picture stands still ${span}: only the words change. Show something new about every 3 to 5 seconds: a photo or cut-out of what the words name, a piece of footage, another background, or a camera move.`
+      : `The same shot stays on screen ${span}. Cut to another picture, angle or piece of footage partway through to keep the pace.` });
+  }
+  // Beats that all look alike: real beats (a second or more), grouped by how they look.
+  const beats = runs.filter((r) => r.len >= 1);
+  if (duration >= 15 && beats.length >= 3) {
+    const fams = [];
+    for (const b of beats) {
+      const f = fams.find((x) => lookDistance(x.look, b.mean) <= LOOK_SAME);
+      if (f) { f.beats.push(b); f.len += b.len; } else fams.push({ look: b.mean, beats: [b], len: b.len });
+    }
+    const big = fams.sort((a, b) => b.len - a.len)[0];
+    const total = beats.reduce((a, b) => a + b.len, 0);
+    if (big.beats.length >= 3 && big.len / total >= 0.6) {
+      out.push({ kind: 'look', severity: big.len / total >= 0.75 ? 'warn' : 'info', t: r2(big.beats[1].from), message: `${big.beats.length} of the scene's ${beats.length} beats look the same behind the words (${Math.round((100 * big.len) / total)}% of the time; at ${big.beats.slice(0, 5).map((b) => `${r1(b.from)} s`).join(', ')}${big.beats.length > 5 ? ', ...' : ''}). A video of text on one background reads as basic: give the beats their own pictures, footage or backgrounds, and keep the shared look for the hook and the end card.` });
+    }
+  }
+  return out;
+}
+
+/** Samples a video's picture with its words hidden, through the whole scene, and judges how much it changes. */
+async function lookIssues(page, scene, { aspect }) {
+  const duration = Number(scene.duration) || 6;
+  if (duration < 8 || duration > 180) return []; // a loop or a long screencast: not a short video's pacing
+  const step = duration > 90 ? 1 : 0.5;
+  const width = aspect >= 1 ? 320 : 180, height = Math.round(width / aspect);
+  const [cols, rows] = aspect >= 1 ? [16, Math.max(4, Math.round(16 / aspect))] : [Math.max(4, Math.round(16 * aspect)), 16];
+  await page.setViewportSize({ width, height });
+  await page.waitForTimeout(200);
+  await page.evaluate(() => { const s = document.createElement('style'); s.id = 'upw-look-off'; s.textContent = '.upw-txt,.upw-txt *,.upw-cap,.upw-cap *{visibility:hidden!important}'; document.head.appendChild(s); });
+  const samples = [];
+  try {
+    for (let t = 0; t < duration - 0.05; t = r2(t + step)) {
+      await page.evaluate(async (s) => { window.P.seek(s); if (window.P.settle) await window.P.settle(); }, t);
+      const ok = await page.waitForFunction(() => [...document.querySelectorAll('video')].every((v) => !v.seeking && v.readyState >= 2), null, { timeout: 3000 }).then(() => true).catch(() => false);
+      if (ok) await page.evaluate(async (s) => { window.P.seek(s); if (window.P.settle) await window.P.settle(); }, t);
+      samples.push({ t, look: lookOf(PNG.sync.read(await page.screenshot({ type: 'png' })), cols, rows) });
+    }
+  } finally {
+    await page.evaluate(() => document.getElementById('upw-look-off')?.remove()).catch(() => {});
+  }
+  return lookFindings(samples, step, duration);
+}
+
+/* ------------------------------------------------------------------ fonts */
+
+/**
+ * Every font the scene's texts ask for (family, weight, style) with the letters set in it, and what the page really
+ * has: the font's files and their state, whether it comes from this computer instead, and the letters that are drawn
+ * from another font because this one has no glyph for them. Runs in the page. capWords: the words captions will show.
+ */
+async function fontsInPage(capWords) {
+  const GENERIC = /^(system-ui|-apple-system|blinkmacsystemfont|sans-serif|serif|monospace|cursive|fantasy|math|emoji|ui-[a-z-]+)$/i;
+  const groups = new Map();
+  const note = (id, leaf, text) => {
+    const cs = getComputedStyle(leaf);
+    const family = (cs.fontFamily.split(',')[0] || '').trim().replace(/^["']|["']$/g, '');
+    if (!family || GENERIC.test(family)) return;
+    if (cs.textTransform === 'uppercase') text = text.toUpperCase();
+    const weight = Number(cs.fontWeight) || 400, style = cs.fontStyle === 'normal' ? 'normal' : 'italic';
+    const key = `${family}|${weight}|${style}`;
+    const g = groups.get(key) || { family, weight, style, ids: [], chars: new Set(), by: {} };
+    if (!g.ids.includes(id)) g.ids.push(id);
+    for (const c of text) { g.chars.add(c); (g.by[id] ||= new Set()).add(c); }
+    groups.set(key, g);
+  };
+  for (const el of document.querySelectorAll('[data-layer]')) {
+    const id = el.dataset.layer;
+    if (el.dataset.ref !== undefined || el.dataset.hidden !== undefined) continue;
+    const own = (sel) => [...el.querySelectorAll(sel)].find((n) => n.closest('[data-layer]') === el);
+    const txt = own('.upw-txt'), cap = own('.upw-cap');
+    if (txt) {
+      const leaves = [...txt.querySelectorAll('.upw-wi')];
+      for (const leaf of leaves.length ? leaves : [...txt.querySelectorAll('.upw-w')].length ? [...txt.querySelectorAll('.upw-w')] : [txt]) note(id, leaf, leaf.textContent || '');
+    } else if (cap && capWords) note(id, cap.firstElementChild || cap, capWords);
+  }
+  const cv = document.createElement('canvas');
+  cv.width = 72; cv.height = 72;
+  const g2 = cv.getContext('2d', { willReadFrequently: true });
+  const out = [];
+  for (const g of groups.values()) {
+    const font = (fam, px = 44) => `${g.style} ${g.weight} ${px}px ${fam}`;
+    const pic = (fam, c) => {
+      g2.clearRect(0, 0, 72, 72); g2.font = font(fam); g2.fillStyle = '#000'; g2.fillText(c, 10, 52);
+      const d = g2.getImageData(0, 0, 72, 72).data;
+      let h = 0;
+      for (let i = 3; i < d.length; i += 4) h = (Math.imul(h, 31) + d[i]) >>> 0;
+      return `${g2.measureText(c).width.toFixed(2)}:${h}`;
+    };
+    // A letter comes from the font when it looks the same whatever stands behind the font in the list, and not like
+    // that fallback on its own.
+    const fam = `"${g.family.replace(/"/g, '')}"`;
+    const from = (c) => { const a = pic(`${fam}, monospace`, c); return a === pic(`${fam}, serif`, c) && a !== pic('monospace', c); };
+    const text = [...g.chars].filter((c) => /\S/.test(c) && !/[\p{Extended_Pictographic}\p{M}​-‏︎️]/u.test(c)).join('');
+    const isFace = (f) => f.family.replace(/["']/g, '') === g.family;
+    if ([...document.fonts].some(isFace)) await document.fonts.load(font(fam, 16), text || 'A').catch(() => {});
+    const faces = [...document.fonts].filter(isFace).map((f) => ({ weight: String(f.weight), style: f.style, status: f.status }));
+    const local = !faces.length && ['a', 'R', 'g', '5'].some(from);
+    const usable = faces.some((f) => f.status === 'loaded') || local;
+    // A sign the font lacks matters among words; a text that is only a sign (a tick, a cross) is an icon.
+    const word = (c) => /[\p{L}\p{N}]/u.test(c);
+    const lacking = usable ? [...text].filter((c) => !from(c)) : [];
+    const missingIn = g.ids.filter((id) => { const hit = lacking.filter((c) => g.by[id].has(c)); return hit.some(word) || (hit.length > 0 && [...g.by[id]].some(word)); });
+    const missing = lacking.filter((c) => missingIn.some((id) => g.by[id].has(c)));
+    out.push({ family: g.family, weight: g.weight, style: g.style, ids: g.ids, faces, local, missing, missingIn });
+  }
+  return out;
+}
+
+const WEB_SAFE = new Set(['arial', 'helvetica', 'helvetica neue', 'georgia', 'times new roman', 'times', 'courier new', 'courier', 'verdana', 'tahoma', 'trebuchet ms', 'impact', 'segoe ui', 'roboto', 'menlo', 'consolas']);
+
+/** The weight a browser shows for `want` when the font only has `have` (CSS font matching), as [lo, hi] ranges. */
+export function nearestWeight(want, ranges) {
+  if (ranges.some(([lo, hi]) => want >= lo && want <= hi)) return want;
+  const above = ranges.filter(([lo]) => lo > want).map(([lo]) => lo).sort((a, b) => a - b);
+  const below = ranges.filter(([, hi]) => hi < want).map(([, hi]) => hi).sort((a, b) => b - a);
+  if (want > 500) return above[0] ?? below[0];
+  if (want < 400) return below[0] ?? above[0];
+  // 400 and 500: up to 500 first, then lighter, then heavier.
+  const near500 = above.find((w) => w <= 500);
+  return near500 ?? below[0] ?? above[0];
+}
+
+/**
+ * Judges what fontsInPage found. Pure, so it can be tested. Returns check issues of kind 'font'.
+ * groups: [{ family, weight, style, ids, faces: [{ weight: '700' | '100 900', style, status }], local, missing: [chars], missingIn: [ids] }]
+ */
+export function fontFindings(groups, { nameOf = (id) => id, startOf = () => 0 } = {}) {
+  const out = [];
+  const who = (ids) => { const n = ids.map(nameOf); return n.length > 3 ? `${n.slice(0, 3).join(', ')} and ${n.length - 3} more` : n.join(', '); };
+  const issue = (g, severity, message) => out.push({ kind: 'font', severity, t: startOf(g.ids[0]), layerId: g.ids[0], message });
+  const seen = new Set();
+  for (const g of groups) {
+    const loaded = g.faces.some((f) => f.status === 'loaded');
+    // The family itself: once, however many weights ask for it.
+    if (!seen.has(g.family)) {
+      const all = groups.filter((x) => x.family === g.family).flatMap((x) => x.ids).filter((id, i, a) => a.indexOf(id) === i);
+      if (!g.faces.length && !g.local) { seen.add(g.family); issue(g, 'warn', `The font "${g.family}" isn't loaded, so ${who(all)} show${all.length > 1 ? '' : 's'} in a fallback font. Add it to stage.fonts with its stylesheet link, or pick a font that is.`); continue; }
+      if (g.faces.length && !loaded) { seen.add(g.family); issue(g, 'warn', `The font "${g.family}" did not load (its link in stage.fonts failed or has another family name), so ${who(all)} show${all.length > 1 ? '' : 's'} in a fallback font.`); continue; }
+      if (!g.faces.length && g.local && !WEB_SAFE.has(g.family.toLowerCase())) issue(g, 'info', `The font "${g.family}" comes from this computer, not from the scene: on another computer ${who(all)} show${all.length > 1 ? '' : 's'} in a fallback font. Add it to stage.fonts with its stylesheet link.`);
+      seen.add(g.family);
+    } else if (!loaded && !g.local) continue;
+    // The weight and the slant.
+    if (loaded) {
+      const italic = g.style !== 'normal';
+      const sameStyle = g.faces.filter((f) => (f.style !== 'normal') === italic);
+      const pool = sameStyle.length ? sameStyle : g.faces;
+      const ranges = pool.map((f) => String(f.weight).split(/\s+/).map(Number)).map(([lo, hi]) => [lo, hi ?? lo]).filter(([lo]) => lo > 0);
+      const shown = ranges.length ? nearestWeight(g.weight, ranges) : g.weight;
+      if (shown !== g.weight) {
+        const has = [...new Set(ranges.map(([lo, hi]) => (lo === hi ? `${lo}` : `${lo}-${hi}`)))].sort((a, b) => parseInt(a) - parseInt(b)).join(', ');
+        const fake = g.weight >= 600 && shown < 600;
+        issue(g, fake ? 'warn' : 'info', `"${g.family}" has no weight ${g.weight} in its link (it has ${has}), so ${who(g.ids)} show${g.ids.length > 1 ? '' : 's'} at ${shown}${fake ? ', with a bold the browser fakes (smudged letters)' : ''}. Add ${g.weight} to the link in stage.fonts, or use ${shown}.`);
+      }
+      if (italic && !sameStyle.length) issue(g, 'info', `"${g.family}" has no italic in its link, so the browser slants ${who(g.ids)} itself. Add the italic to the link in stage.fonts, or drop the italic.`);
+    }
+    // Letters the font has no glyph for.
+    if (g.missing.length) {
+      const letters = g.missing.filter((c) => /[\p{L}\p{N}]/u.test(c));
+      const list = g.missing.slice(0, 12).map((c) => `"${c}"`).join(' ') + (g.missing.length > 12 ? ` and ${g.missing.length - 12} more` : '');
+      const where = g.missingIn?.length ? g.missingIn : g.ids;
+      out.push({ kind: 'font', severity: letters.length ? 'warn' : 'info', t: startOf(where[0]), layerId: where[0], message: `"${g.family}"${g.weight !== 400 ? ` ${g.weight}` : ''} has no ${list}, so ${letters.length ? 'those letters' : 'those signs'} in ${who(where)} come from another font and look out of place. ${letters.length ? 'Pick a font that covers this language, or add its subset to the link in stage.fonts.' : 'Use another sign, or a font that has it.'}` });
+    }
+  }
+  return out;
+}
+
+/** The scene's texts and captions: is every font, weight and letter really drawn from the font asked for? */
+async function fontIssues(page, scene) {
+  const layers = flat(scene.layers);
+  const capWords = (scene.audio || []).flatMap((a) => (a.words || []).map((w) => w.w)).join(' ');
+  const groups = await page.evaluate(fontsInPage, capWords);
+  const byId = new Map(layers.map((l) => [l.id, l]));
+  const nameOf = (id) => { const l = byId.get(id); return !l ? id : l.name && l.name !== l.id ? l.name : l.type === 'text' ? `"${String(l.text).split('\n')[0].slice(0, 30)}"` : l.type === 'captions' ? 'the captions' : l.id; };
+  return fontFindings(groups, { nameOf, startOf: (id) => r2(Number(byId.get(id)?.start) || 0) });
+}
+
 /** The same find on many layers (forty caption lines) as a few lines and a count. */
 function tidy(issues) {
   const out = [], count = {};
   for (const i of issues.sort((a, b) => (a.severity === b.severity ? a.t - b.t : a.severity === 'warn' ? -1 : 1))) {
     const key = `${i.kind}:${i.severity}`;
     count[key] = (count[key] || 0) + 1;
-    if (i.kind === 'expect' || count[key] <= 5) out.push(i);
+    if (i.kind === 'expect' || i.kind === 'look' || i.kind === 'font' || count[key] <= 5) out.push(i);
   }
-  for (const [key, n] of Object.entries(count)) if (!key.startsWith('expect') && n > 5) { const last = out.filter((i) => `${i.kind}:${i.severity}` === key).pop(); last.message += ` (and ${n - 5} more like this)`; }
+  for (const [key, n] of Object.entries(count)) if (!key.startsWith('expect') && !key.startsWith('look') && !key.startsWith('font') && n > 5) { const last = out.filter((i) => `${i.kind}:${i.severity}` === key).pop(); last.message += ` (and ${n - 5} more like this)`; }
   return out;
 }
