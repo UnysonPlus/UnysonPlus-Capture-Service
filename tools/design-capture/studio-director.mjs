@@ -18,7 +18,7 @@ import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { aiBackend, askText, askWithImages, extractJson, stripReasoning } from './to-ai.mjs';
 import { launchRenderer, pageHtml } from './studio-render.mjs';
-import { seenIssues } from './studio-seen.mjs';
+import { seenIssues, glWatchHtml } from './studio-seen.mjs';
 
 const clip = (s, n) => String(s || '').slice(0, n);
 const err = (msg, code = 400) => Object.assign(new Error(msg), { code });
@@ -124,7 +124,7 @@ export async function seeScene({ scene, playerBase }) {
   const { browser } = await launchRenderer();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1 });
-    await page.setContent(pageHtml(scene, playerBase, { composite: true }), { waitUntil: 'load', timeout: 60000 });
+    await page.setContent(glWatchHtml(pageHtml(scene, playerBase, { composite: true })), { waitUntil: 'load', timeout: 60000 });
     await page.waitForFunction(() => window.__ready || window.__error, null, { timeout: 45000 }).catch(() => {});
     const bad = await page.evaluate(() => window.__error || '');
     if (bad) throw new Error(`The scene did not play: ${bad}`);
@@ -146,7 +146,7 @@ export async function renderStills({ scene, playerBase, times, width = 1280, see
   const { browser } = await launchRenderer();
   try {
     const page = await browser.newPage({ viewport: { width, height }, deviceScaleFactor: 1 });
-    await page.setContent(pageHtml(scene, playerBase, { composite: true }), { waitUntil: 'load', timeout: 60000 });
+    await page.setContent(glWatchHtml(pageHtml(scene, playerBase, { composite: true })), { waitUntil: 'load', timeout: 60000 });
     await page.waitForFunction(() => window.__ready || window.__error, null, { timeout: 45000 }).catch(() => {});
     const bad = await page.evaluate(() => window.__error || '');
     if (bad) throw new Error(`The scene did not play: ${bad}`);

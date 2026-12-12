@@ -13,6 +13,8 @@
  *            scene whose beats nearly all look the same (the same wall, only the words change).
  *   fonts    Every font a text asks for: its file loaded, the weight exists, and each letter is drawn from it (not from a
  *            fallback because the font has no glyph for it, as happens with a translation).
+ *   webgl    Shaders that do not compile or link, WebGL refused or lost, layers the player could not build: each one a
+ *            layer that is silently blank (needs the page made with glWatchHtml).
  *
  * The moments photographed are chosen from a sweep of the scene, so every text is seen while it is fully up.
  */
@@ -307,7 +309,7 @@ export function promiseIssues(layers, rows, step, duration, h, nameOf) {
 
 /**
  * Measures a scene already mounted in a page (studio-render's pageHtml: window.P). Returns
- * [{ kind: 'contrast' | 'hidden' | 'orphan' | 'clipped' | 'expect' | 'look' | 'font', severity, t, layerId?, message }].
+ * [{ kind: 'contrast' | 'hidden' | 'orphan' | 'clipped' | 'expect' | 'look' | 'font' | 'webgl', severity, t, layerId?, message }].
  */
 export async function seenIssues(page, scene, opts = {}) {
   const bps = scene.stage?.breakpoints || [];
@@ -324,6 +326,8 @@ export async function seenIssues(page, scene, opts = {}) {
     if (!narrow && scene.mode === 'video' && opts.looks !== false) found.push(...(await lookIssues(page, scene, { aspect }).catch((e) => { console.error(`[studio-seen] looks: ${e.message}`); return []; })));
   }
   if (opts.fonts !== false) found.push(...(await fontIssues(page, scene).catch((e) => { console.error(`[studio-seen] fonts: ${e.message}`); return []; })));
+  // Last: by now the whole scene has been played through, so every shader has been compiled.
+  found.push(...(await glIssues(page, scene).catch((e) => { console.error(`[studio-seen] webgl: ${e.message}`); return []; })));
   return found;
 }
 
@@ -664,14 +668,90 @@ async function fontIssues(page, scene) {
   return fontFindings(groups, { nameOf, startOf: (id) => r2(Number(byId.get(id)?.start) || 0) });
 }
 
+/* ------------------------------------------------------------------ WebGL */
+
+/**
+ * Put in the page before the player (see glWatchHtml): notes every shader that fails to compile or link, with its
+ * log, every canvas that asks for WebGL and gets none, every WebGL context that is lost, and the player's own
+ * "could not be built" warnings, each with the layer it belongs to.
+ */
+export const GL_WATCH = `(() => {
+  if (window.__upwGL) return;
+  const W = window.__upwGL = [];
+  const layerOf = (c) => { try { const l = c && c.closest && c.closest('[data-layer]'); return l ? l.dataset.layer : null; } catch (e) { return null; } };
+  const note = (kind, canvas, extra) => { W.push(Object.assign({ kind: kind, layer: layerOf(canvas), canvas: canvas || null }, extra || {})); };
+  [window.WebGLRenderingContext, window.WebGL2RenderingContext].filter(Boolean).forEach((P) => {
+    const cs = P.prototype.compileShader, lp = P.prototype.linkProgram;
+    P.prototype.compileShader = function (s) {
+      cs.call(this, s);
+      try { if (!this.isContextLost() && !this.getShaderParameter(s, this.COMPILE_STATUS)) note('shader', this.canvas, { stage: this.getShaderParameter(s, this.SHADER_TYPE) === this.VERTEX_SHADER ? 'vertex' : 'fragment', log: String(this.getShaderInfoLog(s) || '').slice(0, 400) }); } catch (e) {}
+    };
+    P.prototype.linkProgram = function (p) {
+      lp.call(this, p);
+      try { if (!this.isContextLost() && !this.getProgramParameter(p, this.LINK_STATUS)) note('link', this.canvas, { log: String(this.getProgramInfoLog(p) || '').slice(0, 400) }); } catch (e) {}
+    };
+  });
+  const gc = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function (kind) {
+    const ctx = gc.apply(this, arguments);
+    if (/webgl/i.test(String(kind))) {
+      if (!ctx) note('nocontext', this);
+      else if (!this.__upwLost) { this.__upwLost = 1; const c = this; c.addEventListener('webglcontextlost', () => note('lost', c)); }
+    }
+    return ctx;
+  };
+  const warn = console.warn;
+  console.warn = function () {
+    try { const t = Array.prototype.map.call(arguments, String).join(' '); const m = /layer "([^"]+)" could not be built:?\\s*(.{0,200})/.exec(t); if (m) W.push({ kind: 'unbuilt', layer: m[1], log: m[2] }); const k = /custom code clip "([^"]+)" failed:?\\s*(.{0,200})/.exec(t); if (k) W.push({ kind: 'code', clip: k[1], log: k[2] }); } catch (e) {}
+    return warn.apply(this, arguments);
+  };
+})();`;
+
+/** The render page's html with the WebGL watch first in its head, so it is in place before the player loads. */
+export const glWatchHtml = (html) => html.replace('<head>', `<head><script>${GL_WATCH}</script>`);
+
+/**
+ * Judges what the WebGL watch saw. Pure, so it can be tested. Each entry: { kind: 'shader' | 'link' | 'nocontext' |
+ * 'lost' | 'unbuilt', layer, stage?, log? }. One issue per layer and kind; a shader's first error line is quoted.
+ */
+export function glFindings(seen, { nameOf = (id) => id, startOf = () => 0 } = {}) {
+  const out = [], done = new Set();
+  const first = (log) => String(log || '').split(/\r?\n/).map((l) => l.trim()).find((l) => /error/i.test(l)) || String(log || '').trim().split(/\r?\n/)[0] || '';
+  for (const e of seen) {
+    const key = `${e.kind === 'link' ? 'shader' : e.kind}|${e.layer || ''}`;
+    if (done.has(key)) continue;
+    done.add(key);
+    const who = e.layer ? nameOf(e.layer) : 'A layer drawn off-screen (the Painted look, or custom code)';
+    const quote = first(e.log) ? ` (${first(e.log).slice(0, 160)})` : '';
+    const msg = e.kind === 'shader' ? `The ${e.stage || ''}${e.stage ? ' ' : ''}shader in ${who} does not compile, so it draws nothing${quote}. Fix the shader code.`
+      : e.kind === 'link' ? `The shaders in ${who} do not link, so it draws nothing${quote}. Check that the vertex and fragment shaders match.`
+      : e.kind === 'nocontext' ? `${who} asked for WebGL and this computer gave none, so it is blank here and in a render made here. Turn on the graphics card (hardware acceleration) or render on another computer.`
+      : e.kind === 'code' ? `The custom code on ${who} stopped with an error, so it does nothing${quote}. Fix the code.`
+      : e.kind === 'lost' ? `${who} lost its WebGL context and went blank, usually from too many 3D layers or effects on screen at once. Use fewer at the same time.`
+      : `${who} could not be built, so it is missing from the picture${quote}.`;
+    out.push({ kind: 'webgl', severity: 'warn', t: e.layer ? startOf(e.layer) : 0, ...(e.layer ? { layerId: e.layer } : {}), message: msg });
+  }
+  return out;
+}
+
+/** What the WebGL watch saw while the scene was measured (nothing when the page had no watch). */
+async function glIssues(page, scene) {
+  const seen = await page.evaluate(() => (window.__upwGL || []).map((e) => ({ kind: e.kind, layer: e.layer || (e.canvas && e.canvas.closest && e.canvas.closest('[data-layer]')?.dataset.layer) || null, clip: e.clip, stage: e.stage, log: e.log }))).catch(() => []);
+  if (!seen.length) return [];
+  const layers = flat(scene.layers), byId = new Map(layers.map((l) => [l.id, l]));
+  for (const e of seen) if (e.kind === 'code' && !e.layer) e.layer = layers.find((l) => (l.clips || []).some((c) => c.id === e.clip))?.id || null;
+  const nameOf = (id) => { const l = byId.get(id); return !l ? `layer "${id}"` : l.name && l.name !== l.id ? l.name : `the ${l.type} layer "${l.id}"`; };
+  return glFindings(seen, { nameOf, startOf: (id) => r2(Number(byId.get(id)?.start) || 0) });
+}
+
 /** The same find on many layers (forty caption lines) as a few lines and a count. */
 function tidy(issues) {
   const out = [], count = {};
   for (const i of issues.sort((a, b) => (a.severity === b.severity ? a.t - b.t : a.severity === 'warn' ? -1 : 1))) {
     const key = `${i.kind}:${i.severity}`;
     count[key] = (count[key] || 0) + 1;
-    if (i.kind === 'expect' || i.kind === 'look' || i.kind === 'font' || count[key] <= 5) out.push(i);
+    if (i.kind === 'expect' || i.kind === 'look' || i.kind === 'font' || i.kind === 'webgl' || count[key] <= 5) out.push(i);
   }
-  for (const [key, n] of Object.entries(count)) if (!key.startsWith('expect') && !key.startsWith('look') && !key.startsWith('font') && n > 5) { const last = out.filter((i) => `${i.kind}:${i.severity}` === key).pop(); last.message += ` (and ${n - 5} more like this)`; }
+  for (const [key, n] of Object.entries(count)) if (!key.startsWith('expect') && !key.startsWith('look') && !key.startsWith('font') && !key.startsWith('webgl') && n > 5) { const last = out.filter((i) => `${i.kind}:${i.severity}` === key).pop(); last.message += ` (and ${n - 5} more like this)`; }
   return out;
 }
