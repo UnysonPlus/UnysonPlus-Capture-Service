@@ -17,6 +17,7 @@ import { createServer } from 'node:http';
 import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
+import { renderPlan, compare, mediaAddresses } from './studio-rerender.mjs';
 
 const OUT = join(process.env.CAPTURE_OUT || join(process.cwd(), 'capture-out'), 'studio-renders');
 // The longest scene the format allows (3,600 s since player 0.0.76 / Studio 0.1.77; it was 600), at the
@@ -215,7 +216,9 @@ export function startRender(input) {
   const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const slug = String(scene.title || 'scene').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'scene';
   const tag = transparent ? '-alpha' : '';
-  const job = { id, state: 'queued', done: 0, total: frames, width, height, fps, format, transparent, composite, cover, blur, file: join(OUT, `${slug}-${width}x${height}${tag}-${id}.${format}`), name: `${slug}-${width}x${height}${tag}.${format}`, error: '', startedAt: Date.now(), cancel: false };
+  // Re-render only what changed (on unless reuse: false): pieces whose fingerprint matches the last render are kept.
+  const reuse = input.reuse !== false;
+  const job = { id, state: 'queued', done: 0, total: frames, width, height, fps, format, transparent, composite, cover, blur, reuse, slug, playerBase, file: join(OUT, `${slug}-${width}x${height}${tag}-${id}.${format}`), name: `${slug}-${width}x${height}${tag}.${format}`, error: '', startedAt: Date.now(), cancel: false };
   jobs.set(id, job);
   queue = queue.then(() => run(job, scene, playerBase)).catch(() => {});
   return job;
@@ -224,7 +227,7 @@ export function startRender(input) {
 export function jobInfo(id) {
   const j = jobs.get(id);
   if (!j) return null;
-  return { id: j.id, state: j.state, done: j.done, total: j.total, error: j.error, name: j.name, bytes: j.bytes || 0, seconds: Math.round((Date.now() - j.startedAt) / 1000), warnings: j.warnings || [], step: j.step || '', workers: j.workers || 1, gpu: j.gpu || null, encoder: j.encoder || '', cover: j.coverFile && existsSync(j.coverFile) ? `${j.name.replace(/\.[a-z0-9]+$/, '')}-cover.png` : '' };
+  return { id: j.id, state: j.state, done: j.done, total: j.total, error: j.error, name: j.name, bytes: j.bytes || 0, seconds: Math.round((Date.now() - j.startedAt) / 1000), warnings: j.warnings || [], step: j.step || '', workers: j.workers || 1, gpu: j.gpu || null, encoder: j.encoder || '', cover: j.coverFile && existsSync(j.coverFile) ? `${j.name.replace(/\.[a-z0-9]+$/, '')}-cover.png` : '', pieces: j.pieces || null };
 }
 export const jobFile = (id) => { const j = jobs.get(id); return j && j.state === 'done' && existsSync(j.file) ? j : null; };
 /** The cover image a render made (its poster frame), if it made one. */
@@ -505,16 +508,16 @@ async function run(job, scene, playerBase) {
     tmp = join(tmpdir(), `upw-render-${job.id}`);
     mkdirSync(tmp, { recursive: true });
     const mix = await audioMix(scene, tmp, 1, page);
+    if (job.reuse) {
+      await renderInPieces(job, scene, { ffmpeg, page, mix, S, playerBase, shown });
+      if (job.cover) await takeCover(job, scene, page);
+      job.bytes = statSync(job.file).size;
+      job.state = 'done';
+      return;
+    }
     if (mix) args.push(...mix.inputs, '-filter_complex', mix.filter, '-map', '0:v', '-map', '[aout]');
     // Each group of S sub-frames becomes the average of the group, kept once (the last of each group sees them all).
-    if (S > 1) args.push('-vf', `tmix=frames=${S},select='eq(mod(n\,${S})\,${S - 1})',setpts=N/(${job.fps}*TB)`, '-r', String(job.fps));
-    if (job.format === 'webm') args.push('-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '30', '-row-mt', '1', '-pix_fmt', job.transparent ? 'yuva420p' : 'yuv420p', ...(job.transparent ? ['-auto-alt-ref', '0'] : []));
-    else if (job.format === 'mov') args.push('-c:v', 'prores_ks', '-profile:v', job.transparent ? '4' : '3', '-pix_fmt', job.transparent ? 'yuva444p10le' : 'yuv422p10le', '-vendor', 'apl0');
-    else {
-      const hw = findHwEncoder(ffmpeg);
-      job.encoder = hw ? hw.label : 'processor';
-      args.push(...(hw ? hw.args : ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18']), '-pix_fmt', 'yuv420p', '-movflags', '+faststart');
-    }
+    args.push(...videoArgs(job, ffmpeg, S));
     if (mix) args.push(...(job.format === 'webm' ? ['-c:a', 'libopus', '-b:a', '160k'] : job.format === 'mov' ? ['-c:a', 'pcm_s16le'] : ['-c:a', 'aac', '-b:a', '192k']), '-t', (job.total / job.fps).toFixed(3));
     args.push(job.file);
     enc = spawn(ffmpeg, args, { stdio: ['pipe', 'ignore', 'pipe'] });
@@ -586,13 +589,7 @@ async function run(job, scene, playerBase) {
     await finished;
     if (process.env.STUDIO_RENDER_DEBUG) console.error(`[studio-render] ${job.total} frames in ${((Date.now() - t0) / 1000).toFixed(1)} s with ${pages.length} worker(s)`);
     // The cover: the scene's still frame (its poster time, or the end), as a PNG beside the video.
-    if (job.cover) {
-      const t = Math.min(scene.duration, typeof scene.playback?.posterTime === 'number' ? scene.playback.posterTime : scene.duration - 0.01);
-      // 3D layers with a path-traced still show it for the cover (player 0.0.75+).
-      await page.evaluate(async (s) => { if (window.P.showStills) await window.P.showStills(true); window.P.seek(s); if (window.P.settle) await window.P.settle(); }, t);
-      job.coverFile = job.file.replace(/\.[a-z0-9]+$/, '-cover.png');
-      await page.screenshot({ path: job.coverFile, type: 'png', omitBackground: !!job.transparent });
-    }
+    if (job.cover) await takeCover(job, scene, page);
     job.bytes = statSync(job.file).size;
     job.state = 'done';
   } catch (e) {
@@ -606,6 +603,157 @@ async function run(job, scene, playerBase) {
     proxied?.close();
     if (tmp) try { rmSync(tmp, { recursive: true, force: true }); } catch { /* best-effort */ }
   }
+}
+
+/** The video encoder's settings (after the frames' input), the same for a whole render and for each piece. */
+function videoArgs(job, ffmpeg, S) {
+  const args = [];
+  if (S > 1) args.push('-vf', `tmix=frames=${S},select='eq(mod(n\,${S})\,${S - 1})',setpts=N/(${job.fps}*TB)`, '-r', String(job.fps));
+  if (job.format === 'webm') args.push('-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', '30', '-row-mt', '1', '-pix_fmt', job.transparent ? 'yuva420p' : 'yuv420p', ...(job.transparent ? ['-auto-alt-ref', '0'] : []));
+  else if (job.format === 'mov') args.push('-c:v', 'prores_ks', '-profile:v', job.transparent ? '4' : '3', '-pix_fmt', job.transparent ? 'yuva444p10le' : 'yuv422p10le', '-vendor', 'apl0');
+  else {
+    const hw = findHwEncoder(ffmpeg);
+    job.encoder = hw ? hw.label : 'processor';
+    args.push(...(hw ? hw.args : ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18']), '-pix_fmt', 'yuv420p', '-movflags', '+faststart');
+  }
+  return args;
+}
+
+/** The cover: the scene's still frame (its poster time, or the end), as a PNG beside the video. */
+async function takeCover(job, scene, page) {
+  const t = Math.min(scene.duration, typeof scene.playback?.posterTime === 'number' ? scene.playback.posterTime : scene.duration - 0.01);
+  // 3D layers with a path-traced still show it for the cover (player 0.0.75+).
+  await page.evaluate(async (s) => { if (window.P.showStills) await window.P.showStills(true); window.P.seek(s); if (window.P.settle) await window.P.settle(); }, t);
+  job.coverFile = job.file.replace(/\.[a-z0-9]+$/, '-cover.png');
+  await page.screenshot({ path: job.coverFile, type: 'png', omitBackground: !!job.transparent });
+}
+
+/*
+ * Re-render only what changed (studio-rerender.mjs). The video is made of pieces of about 3 s, each encoded on its own
+ * and kept in a cache per scene and output (its title, size, format); a piece whose fingerprint matches the last render
+ * is reused as it is, the rest are rendered, and the pieces are joined without re-encoding, with the sound mixed afresh.
+ * An editor changing one act of a reel waits for that act, not the whole video. The cache keeps the last render of up
+ * to 12 scenes for 14 days; reuse: false renders in one pass as before (and leaves the cache alone).
+ */
+const CACHE = join(OUT, '..', 'studio-render-cache');
+const PIECE_SECONDS = 3;
+// Bump to throw every cached piece away (a change in how frames are taken or encoded).
+const PIECES_VERSION = 1;
+const EXT = { mp4: 'mp4', webm: 'webm', mov: 'mov' };
+
+function pruneCache(keep) {
+  try {
+    const dirs = readdirSync(CACHE).map((d) => ({ d, t: statSync(join(CACHE, d)).mtimeMs })).sort((a, b) => b.t - a.t);
+    dirs.forEach((x, i) => { if (x.d !== keep && (i >= 12 || Date.now() - x.t > 14 * 86400 * 1000)) rmSync(join(CACHE, x.d), { recursive: true, force: true }); });
+  } catch { /* best-effort */ }
+}
+
+async function renderInPieces(job, scene, ctx) {
+  const { ffmpeg, page, mix, S, playerBase, shown } = ctx;
+  const vArgs = videoArgs(job, ffmpeg, S);
+  const settings = { v: PIECES_VERSION, w: job.width, h: job.height, fps: job.fps, format: job.format, transparent: job.transparent, composite: job.composite, blur: S, encoder: job.encoder || '', args: vArgs, player: playerBase };
+  const stamps = {};
+  for (const src of mediaAddresses(scene).slice(0, 200)) if (/^https?:/.test(src)) stamps[src] = await sourceStamp(src);
+  const plan = renderPlan(scene, { fps: job.fps, total: job.total, chunkSeconds: PIECE_SECONDS, settings, stamps });
+  const key = createHash('sha1').update(`${job.slug}|${job.width}x${job.height}|${job.format}|${job.transparent ? 'a' : ''}`).digest('hex').slice(0, 16);
+  const dir = join(CACHE, `${job.slug}-${key}`);
+  mkdirSync(dir, { recursive: true });
+  let manifest = null;
+  try { manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')); } catch { /* first render */ }
+  const pieces = compare(plan, manifest).map((p) => ({ ...p, reuse: p.reuse && existsSync(join(dir, p.reuse)) ? p.reuse : null }));
+  const todo = pieces.filter((p) => !p.reuse);
+  job.pieces = { total: pieces.length, reused: pieces.length - todo.length, seconds: PIECE_SECONDS };
+  job.done = pieces.filter((p) => p.reuse).reduce((n, p) => n + (p.to - p.from), 0);
+  job.step = todo.length ? `Rendering ${todo.length} of ${pieces.length} pieces (the rest did not change)` : 'Nothing changed in the pictures: joining the last render with the sound';
+
+  // Workers as for a whole render, sized to what is left to take.
+  const pages = [page];
+  const extra = [];
+  const left = todo.reduce((n, p) => n + (p.to - p.from), 0) * S;
+  const n = Math.min(WORKERS, Math.max(1, Math.floor(left / 30)));
+  for (let i = 1; i < n && todo.length; i++) {
+    const b = (await launchRenderer()).browser;
+    extra.push(b);
+    const p = await b.newPage({ viewport: { width: job.width, height: job.height }, deviceScaleFactor: 1 });
+    await openScenePage(p, pageHtml(shown, playerBase, { transparent: job.transparent, composite: job.composite }));
+    pages.push(p);
+  }
+  job.workers = pages.length;
+  job.closeExtra = () => Promise.all(extra.map((b) => b.close().catch(() => {})));
+  const shoot = async (p, f) => {
+    const t = Math.floor(((Math.floor(f / S) + ((f % S) / S) * 0.5) / job.fps) * 10000 + 1e-6) / 10000;
+    await p.evaluate(async (s) => { window.P.seek(s); if (window.P.settle) await window.P.settle(); }, t);
+    return job.transparent ? p.screenshot({ type: 'png', omitBackground: true }) : p.screenshot({ type: 'jpeg', quality: 95 });
+  };
+
+  for (const piece of todo) {
+    if (job.cancel) throw new Error('Cancelled.');
+    const file = `piece-${piece.hash}.${EXT[job.format]}`;
+    const part = join(dir, `${file}.part`);
+    const enc = spawn(ffmpeg, ['-y', '-loglevel', 'error', '-f', 'image2pipe', '-framerate', String(job.fps * S), '-c:v', job.transparent ? 'png' : 'mjpeg', '-i', '-', ...vArgs, '-f', job.format === 'mov' ? 'mov' : job.format, part], { stdio: ['pipe', 'ignore', 'pipe'] });
+    let encErr = '';
+    enc.stderr.on('data', (d) => { encErr += d; });
+    const finished = new Promise((resolve, reject) => { enc.on('error', reject); enc.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg stopped (${code}): ${encErr.trim().slice(-300)}`)))); });
+    finished.catch(() => {});
+    let pipeErr = null;
+    enc.stdin.on('error', (e) => { pipeErr = e; });
+    try {
+      const chains = pages.map(() => Promise.resolve());
+      const pending = new Map();
+      const first = piece.from * S, last = piece.to * S;
+      let scheduled = first;
+      const AHEAD = pages.length * 3;
+      for (let f = first; f < last; f++) {
+        if (job.cancel) throw new Error('Cancelled.');
+        while (scheduled < last && scheduled < f + AHEAD) {
+          const w = scheduled % pages.length, k = scheduled;
+          const shot = chains[w].then(() => shoot(pages[w], k));
+          shot.catch(() => {});
+          chains[w] = shot;
+          pending.set(k, shot);
+          scheduled++;
+        }
+        const img = await pending.get(f);
+        pending.delete(f);
+        if (pipeErr || enc.exitCode !== null) { await finished; throw new Error(`ffmpeg stopped early: ${encErr.trim().slice(-300)}`); }
+        if (!enc.stdin.write(img)) await Promise.race([new Promise((r) => enc.stdin.once('drain', r)), finished]);
+        if ((f + 1) % S === 0) job.done++;
+      }
+      enc.stdin.end();
+      await finished;
+    } catch (e) {
+      try { enc.stdin.destroy(); enc.kill(); } catch { /* already gone */ }
+      try { unlinkSync(part); } catch { /* not written */ }
+      throw e;
+    }
+    renameSync(part, join(dir, file));
+    piece.reuse = file;
+  }
+
+  // Join the pieces as they are and lay the sound under them.
+  const list = join(dir, 'pieces.txt');
+  writeFileSync(list, pieces.map((p) => `file '${join(dir, p.reuse).replace(/\\/g, '/').replace(/'/g, "'\\''")}'`).join('\n') + '\n');
+  const args = ['-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', list];
+  if (mix) args.push(...mix.inputs, '-filter_complex', mix.filter, '-map', '0:v', '-map', '[aout]');
+  args.push('-c:v', 'copy');
+  if (mix) args.push(...(job.format === 'webm' ? ['-c:a', 'libopus', '-b:a', '160k'] : job.format === 'mov' ? ['-c:a', 'pcm_s16le'] : ['-c:a', 'aac', '-b:a', '192k']));
+  args.push('-t', (job.total / job.fps).toFixed(3));
+  if (job.format === 'mp4') args.push('-movflags', '+faststart');
+  args.push(job.file);
+  job.step = 'Joining the pieces and the sound';
+  await new Promise((resolve, reject) => {
+    const p = spawn(ffmpeg, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+    let err = '';
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('error', reject);
+    p.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`Joining the pieces failed (${code}): ${err.trim().slice(-300)}`))));
+  });
+
+  // Keep this render's pieces for the next one; anything older in the folder goes.
+  writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ title: scene.title || '', at: new Date().toISOString(), pieces: pieces.map((p) => ({ index: p.index, from: p.from, to: p.to, hash: p.hash, file: p.reuse })) }, null, 1));
+  const keep = new Set(['manifest.json', 'pieces.txt', ...pieces.map((p) => p.reuse)]);
+  for (const f of readdirSync(dir)) if (!keep.has(f)) try { unlinkSync(join(dir, f)); } catch { /* in use */ }
+  pruneCache(`${job.slug}-${key}`);
 }
 
 /** Keeps the renders folder small: files older than a day go. */

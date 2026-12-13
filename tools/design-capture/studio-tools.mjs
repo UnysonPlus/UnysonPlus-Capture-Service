@@ -75,9 +75,10 @@ export async function withLocalMedia(scene, fn) {
     if (req.method === 'OPTIONS') { res.writeHead(204, allow); return res.end(); }
     const file = files.get(decodeURI(req.url.split('?')[0]));
     if (!file) { res.writeHead(404); return res.end(); }
-    const size = statSync(file).size, type = types[extname(file).toLowerCase()] || 'application/octet-stream';
+    const st = statSync(file), size = st.size, type = types[extname(file).toLowerCase()] || 'application/octet-stream';
     const m = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
-    const head = { 'Content-Type': type, 'Accept-Ranges': 'bytes', ...allow };
+    // The date lets a re-render tell a file replaced under the same name from the one it rendered before.
+    const head = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Last-Modified': st.mtime.toUTCString(), ...allow };
     if (m) {
       const a = m[1] ? Number(m[1]) : 0, b = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
       res.writeHead(206, { ...head, 'Content-Range': `bytes ${a}-${b}/${size}`, 'Content-Length': b - a + 1 });
@@ -204,7 +205,7 @@ async function renderLocal(scene, opts) {
     else if (opts.height && !opts.width) opts = { ...opts, width: Math.round((opts.height * d.width) / d.height / 2) * 2 };
     else opts = { ...opts, ...d };
   }
-  const job = startRender({ scene, playerBase: await playerBase(opts.player), width: opts.width, height: opts.height, fps: opts.fps, format: opts.format, transparent: opts.transparent, composite: opts.composite, cover: opts.cover, blur: opts.blur });
+  const job = startRender({ scene, playerBase: await playerBase(opts.player), width: opts.width, height: opts.height, fps: opts.fps, format: opts.format, transparent: opts.transparent, composite: opts.composite, cover: opts.cover, blur: opts.blur, reuse: opts.reuse });
   for (;;) {
     await sleep(700);
     const i = jobInfo(job.id);
@@ -217,7 +218,7 @@ async function renderLocal(scene, opts) {
       let cover = '';
       const c = jobCover(job.id);
       if (c) { cover = out.replace(/\.[a-z0-9]+$/i, '-cover.png'); copyFileSync(c, cover); }
-      return { file: out, bytes: i.bytes, seconds: i.seconds, warnings: i.warnings, cover, gpu: i.gpu, encoder: i.encoder, workers: i.workers };
+      return { file: out, bytes: i.bytes, seconds: i.seconds, warnings: i.warnings, cover, gpu: i.gpu, encoder: i.encoder, workers: i.workers, pieces: i.pieces };
     }
   }
 }

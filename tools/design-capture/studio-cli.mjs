@@ -6,7 +6,7 @@
 //   node studio-cli.mjs check <scene.json> [--quick]
 //   node studio-cli.mjs inspect <scene.json>
 //   node studio-cli.mjs stills <scene.json> [--times 1.2,3.5] [--out folder] [--width 1280]
-//   node studio-cli.mjs render <scene.json> [--out video.mp4] [--width 1920 --height 1080] [--fps 30] [--format mp4|webm|mov]
+//   node studio-cli.mjs render <scene.json> [--out video.mp4] [--width 1920 --height 1080] [--fps 30] [--format mp4|webm|mov] [--fresh]
 //                              [--transparent] [--composite] [--cover]
 //   node studio-cli.mjs line-chart <scene.json> --data "Jan 12; Feb 18; Mar 15" [--data-file numbers.txt] [--title T] [--prefix $] [--suffix k] [--at 0] [--seconds 4] [--window 6] [--out file]
 //   node studio-cli.mjs review <scene.json> [--brief "point; point" | --brief-file brief.txt] [--out folder]
@@ -48,7 +48,8 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
   check <scene.json>        Validate the scene, run Check scene and look at the rendered picture (--quick: no rendering)
   inspect <scene.json>      Outline: stage, layers and clips in time, sound, key moments
   stills <scene.json>       A frame of each part once it has landed (or --times 1,2.5) as JPEGs in --out, with the layout measured on each
-  render <scene.json>       A video (--out, --width, --height, --fps, --format mp4|webm|mov); needs ffmpeg
+  render <scene.json>       A video (--out, --width, --height, --fps, --format mp4|webm|mov); needs ffmpeg. Again on the
+                            same scene, only the pieces that changed are rendered (--fresh: all of it)
                             --transparent: see-through (WebM or ProRes .mov), --composite: keep reference footage,
                             --cover: also save the still frame as a PNG
                             --blur [n]: motion blur, n sub-frames a frame (default 8; n times the work)
@@ -266,7 +267,7 @@ async function main() {
     case 'render': {
       const r = await renderScene(loadScene(file), {
         out: a.out, width: +a.width || undefined, height: +a.height || undefined, fps: +a.fps || undefined, format: a.format, player: a.player,
-        transparent: !!a.transparent, composite: !!a.composite, cover: !!a.cover, blur: a.blur === true ? 8 : Number(a.blur) || 0,
+        transparent: !!a.transparent, composite: !!a.composite, cover: !!a.cover, blur: a.blur === true ? 8 : Number(a.blur) || 0, reuse: a.fresh ? false : undefined,
         onProgress: (d, t) => progress(`Rendering frame ${d} of ${t}`),
       });
       if (!json && process.stderr.isTTY) process.stderr.write('\n');
@@ -275,7 +276,7 @@ async function main() {
         const { cutCheck } = await import('./studio-cutcheck.mjs');
         r.check = await cutCheck(r.file, loadScene(file)).catch((e) => ({ ok: false, cuts: [], issues: [{ t: null, text: `The check could not run: ${e.message}` }] }));
       }
-      print(`${r.check ? `${cutReport(r.check)}\n` : ''}${r.file} (${(r.bytes / 1e6).toFixed(1)} MB, ${r.seconds}s; drawn on ${r.gpu || 'the processor (software)'}, encoded with ${r.encoder || 'the processor'}, ${r.workers || 1} tab(s) at once)${r.cover ? `
+      print(`${r.check ? `${cutReport(r.check)}\n` : ''}${r.file} (${(r.bytes / 1e6).toFixed(1)} MB, ${r.seconds}s; drawn on ${r.gpu || 'the processor (software)'}, encoded with ${r.encoder || 'the processor'}, ${r.workers || 1} tab(s) at once${r.pieces ? `; ${r.pieces.reused} of ${r.pieces.total} pieces reused from the last render` : ''})${r.cover ? `
 Cover: ${r.cover}` : ''}${r.warnings?.length ? `\nRendered without: ${r.warnings.join(', ')}` : ''}`, r);
       return 0;
     }

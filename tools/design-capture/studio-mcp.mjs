@@ -123,7 +123,7 @@ const TOOLS = [
   {
     name: 'scene_render',
     // Rendering is the last step, only on request: see the description.
-    description: 'Only when the person asks for the video file. Until then hand the scene over for preview in the Studio (project_save gives a link): it plays exactly as the render will look, and a render takes minutes. Render a scene to a video file (MP4 or WebM) with its sound. Needs ffmpeg.',
+    description: 'Only when the person asks for the video file. Until then hand the scene over for preview in the Studio (project_save gives a link): it plays exactly as the render will look, and a render takes minutes. Render a scene to a video file (MP4 or WebM) with its sound. Needs ffmpeg. Rendering the same scene again re-renders only the 3-second pieces whose pictures changed (an edited act, a moved layer) and reuses the rest of the last render; a change to the stage, the camera, the size or the player re-renders everything. fresh: true renders it all in one pass.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -135,16 +135,17 @@ const TOOLS = [
         transparent: { type: 'boolean', description: 'See-through background (webm or mov only): graphics to lay over footage.' },
         composite: { type: 'boolean', description: 'Keep reference footage in the video.' },
         cover: { type: 'boolean', description: 'Also save the still frame as a PNG.' },
+        fresh: { type: 'boolean', description: 'Render every frame again in one pass, ignoring the last render (default false).' },
       },
       required: [],
     },
     run: async (a) => {
       const sc = sceneOf(a);
-      const r = await tools.renderScene(sc, a);
+      const r = await tools.renderScene(sc, { ...a, reuse: a.fresh ? false : undefined });
       // Every cut checked before the video is handed over.
       const c = /\.(mp4|webm)$/i.test(r.file) ? await (await import('./studio-cutcheck.mjs')).cutCheck(r.file, sc).catch(() => null) : null;
       const check = c ? `\nCut check: ${c.ok ? 'OK' : 'PROBLEMS (fix them and render again)'}${c.issues.map((i) => `\n- ${i.t != null ? `${i.t} s: ` : ''}${i.text}`).join('')}` : '';
-      return [text(`${r.file} (${(r.bytes / 1e6).toFixed(1)} MB, rendered in ${r.seconds}s)${r.warnings?.length ? `\nRendered without: ${r.warnings.join(', ')}` : ''}${check}`)];
+      return [text(`${r.file} (${(r.bytes / 1e6).toFixed(1)} MB, rendered in ${r.seconds}s${r.pieces ? `; ${r.pieces.reused} of ${r.pieces.total} pieces reused from the last render` : ''})${r.warnings?.length ? `\nRendered without: ${r.warnings.join(', ')}` : ''}${check}`)];
     },
   },
   {
