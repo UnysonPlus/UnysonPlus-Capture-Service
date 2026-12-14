@@ -42,6 +42,8 @@
 
 import { installFfmpeg, ffmpegStatus, requireFfmpeg } from './studio-ffmpeg.mjs'; // first: it makes a copy the kit installed usable
 import { analyseBeats, checkScene, inspectScene, loadScene, renderScene, sceneStills, separateAudio, transcribeFile } from './studio-tools.mjs';
+import { statSync as __statSync } from 'node:fs';
+const statSize = (f) => { try { return __statSync(f).size; } catch { return 0; } };
 
 const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
 
@@ -107,6 +109,8 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
   blender model <script.py> Blender (in the background) runs an agent's bpy script; what it builds becomes a glTF model
                             for a 3D layer (centred, sized, modifiers applied) with a 4-view preview; --out, --project, --name
   blender frames <script.py|model> Pictures of a model turned full circle, zipped for the Image Sequence element
+  blender glb <script.py|model>    A compressed web GLB that keeps its named parts, for Model Viewer (Parts tab)
+  blender loop <script.py|model>   A seamless looping hero video (MP4, WebM, poster) for a Section background
   blender render <script.py> An animated Blender shot rendered with a transparent background to WebM for a footage layer
                             (--seconds, --fps, --width, --height). Scripts can use hex_color('#00B295') for exact colours
   batch <scene.json>        One video per row of a spreadsheet: --data rows.csv fills the scene's {{placeholders}} (a column
@@ -472,7 +476,19 @@ ${r.chapters.text}`, r);
         print(`${r.zip}: ${r.frames} frames, ${r.width} x ${r.height} px, ${(r.bytes / 1e6).toFixed(1)} MB\nPreview: ${r.preview}\nIn WordPress: add an Image Sequence, Frames from "A zip of frames", Mode "Drag to turn".${r.warnings.map((w) => `\n- ${w}`).join('')}`, r);
         return 0;
       }
-      if (!['model', 'render', 'import'].includes(what) || typeof script !== 'string') { print('Use: blender model <script.py> [--out x.glb] [--project p] [--name "..."], blender render <script.py> [--seconds 4 --fps 30 --width 1080 --height 1080] [--out x.webm] [--project p], blender frames <script.py|model file> [--frames 48 --width 1000 --height 1000 --turn 360 --elevation 14 --animation] [--out x.zip], or blender import <file.blend|.glb|.fbx|.obj|.stl|.usd> [--objects "Lamp,Shade"] [--out x.glb] [--project p]', {}); return 1; }
+      if (what === 'glb' && typeof script === 'string') {
+        // blender glb <script.py|model>: a compressed web GLB with its named parts, for Model Viewer on a Unyson+ page.
+        const r = await (await import('./studio-blender.mjs')).blenderGlb({ ...(/\.py$/i.test(script) ? { script: (await import('node:fs')).readFileSync(script, 'utf8') } : { file: script }), out: typeof a.out === 'string' ? a.out : undefined, draco: !a['no-draco'], webp: !a['no-webp'], maxTexture: a['max-texture'] !== undefined ? Number(a['max-texture']) : 2048, cameras: !!a.cameras, objects: typeof a.objects === 'string' ? a.objects.split(',').map((x) => x.trim()).filter(Boolean) : null });
+        print(`${r.glb}: ${(r.bytes / 1e3).toFixed(0)} KB${r.draco ? ', Draco' : ''}${r.webp ? ', WebP textures' : ''}, ${r.tris.toLocaleString()} triangles\nParts (${r.parts.length}): ${r.parts.map((p) => p.name).join(', ')}${r.cameras.length ? `\nCameras: ${r.cameras.join(', ')}` : ''}\nPreview (assembled, then each part on its own layer): ${r.preview}\nIn WordPress: upload it to the Media Library, add a Model Viewer, and use its Parts tab to take it apart.${r.warnings.map((w) => `\n- ${w}`).join('')}`, r);
+        return 0;
+      }
+      if (what === 'loop' && typeof script === 'string') {
+        // blender loop <script.py|model>: a seamless looping hero video (MP4 + WebM + poster) for a Section background.
+        const r = await (await import('./studio-blender.mjs')).blenderLoop({ ...(/\.py$/i.test(script) ? { script: (await import('node:fs')).readFileSync(script, 'utf8') } : { file: script }), out: typeof a.out === 'string' ? a.out : undefined, mode: a.animation ? 'animation' : a.swing !== undefined ? 'swing' : 'spin', swing: a.swing, seconds: a.seconds, fps: a.fps, width: a.width, height: a.height, elevation: a.elevation, margin: a.margin, align: a.align, background: a.background !== undefined ? String(a.background) : undefined, crossfade: a.crossfade, webm: !a['no-webm'], crf: a.crf });
+        print(`${[r.mp4, r.webm, r.poster].filter(Boolean).map((f) => `${f} (${(statSize(f) / 1e3).toFixed(0)} KB)`).join('\n')}\n${r.seconds} s at ${r.fps} fps, ${r.width} x ${r.height}, rendered in ${r.renderSeconds} s\nPreview: ${r.preview}\nIn WordPress: a Section's Background > Video: the MP4, the WebM and the poster.${r.warnings.map((w) => `\n- ${w}`).join('')}`, r);
+        return 0;
+      }
+      if (!['model', 'render', 'import'].includes(what) || typeof script !== 'string') { print('Use: blender model <script.py> [--out x.glb] [--project p] [--name "..."], blender render <script.py> [--seconds 4 --fps 30 --width 1080 --height 1080] [--out x.webm] [--project p], blender frames <script.py|model file> [--frames 48 --width 1000 --height 1000 --turn 360 --elevation 14 --animation] [--out x.zip], blender glb <script.py|model file> [--out x.glb] [--max-texture 2048] [--no-draco] [--no-webp] [--cameras] [--objects "A,B"], blender loop <script.py|model file> [--seconds 8 --fps 30 --width 1920 --height 1080] [--swing 25] [--animation --crossfade 0.5] [--align left|center|right] [--background "#0d181a"|picture|transparent] [--out x.mp4], or blender import <file.blend|.glb|.fbx|.obj|.stl|.usd> [--objects "Lamp,Shade"] [--out x.glb] [--project p]', {}); return 1; }
       const bl = await import('./studio-blender.mjs');
       if (what === 'import') {
         // A model made in a live Blender session (saved .blend) or another tool, through the same checks and export.

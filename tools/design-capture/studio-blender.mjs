@@ -88,6 +88,21 @@ def add_light_rig(target_size):
         o = bpy.data.objects.new(name, d); o.location = loc; bpy.context.collection.objects.link(o)
         o.rotation_euler = (mathutils.Vector((0, 0, 0)) - mathutils.Vector(loc)).to_track_quat('-Z', 'Y').to_euler()
 
+def web_glass():
+    # Glass made with transmission renders as a white disc in Eevee without its ray-traced refraction, and Model
+    # Viewer shows glass see-through rather than refracting: render it the same way, a faint see-through layer.
+    for m in bpy.data.materials:
+        if not m.use_nodes: continue
+        for n in m.node_tree.nodes:
+            if n.bl_idname != 'ShaderNodeBsdfPrincipled': continue
+            t = n.inputs.get('Transmission Weight') or n.inputs.get('Transmission')
+            if t is None or t.is_linked or t.default_value < 0.3: continue
+            t.default_value = 0
+            n.inputs['Alpha'].default_value = 0.16
+            n.inputs['Roughness'].default_value = max(0.03, n.inputs['Roughness'].default_value)
+            if hasattr(m, 'surface_render_method'): m.surface_render_method = 'BLENDED'
+            else: m.blend_method = 'BLEND'
+
 ${after}
 `;
 }
@@ -583,6 +598,327 @@ export async function blenderFrames({ script = null, file = null, out, frames = 
     const warnings = [];
     if (data.length > 12e6) warnings.push(`The set is ${(data.length / 1e6).toFixed(1)} MB, which visitors download: use fewer or smaller frames, or a lower quality.`);
     return { zip, frames: webps.length, width: P.w, height: P.h, bytes: data.length, preview, warnings };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Web exports for Unyson+ pages (roadmap 12i): a compressed GLB that keeps its named parts (Model Viewer, its Parts
+// tab), and a seamless looping hero video (a Section's background video).
+// ---------------------------------------------------------------------------------------------------------------
+
+/** The objects of a script or a file, ready to export: hidden objects, lights and (unless kept) cameras removed. */
+function exportSource({ script, file, blend, objects, cameras }) {
+  const keep = Array.isArray(objects) && objects.length ? objects : null;
+  const ext = file ? extname(file).toLowerCase() : '';
+  if (file && ext !== '.blend' && !IMPORTERS[ext]) throw new Error(`Can't use ${ext} files: use .py, .blend, .glb, .gltf, .fbx, .obj, .stl, .ply or .usd (usdz, usdc).`);
+  return `
+${blend ? '# An opened .blend file.' : file ? `F = ${JSON.stringify(resolve(file).replace(/\\/g, '/'))}\n${IMPORTERS[ext]}` : `exec(compile(${JSON.stringify(script)}, 'agent-script.py', 'exec'), globals())`}
+KEEP = ${keep ? JSON.stringify(keep) : 'None'}
+KEEP_CAMERAS = ${cameras ? 'True' : 'False'}
+def wanted(o):
+    if KEEP is None: return True
+    while o is not None:
+        if o.name in KEEP: return True
+        o = o.parent
+    return False
+scene_objs = set(bpy.context.scene.objects)
+for o in list(bpy.data.objects):
+    drop = o not in scene_objs or o.hide_render or o.type in ('LIGHT', 'LIGHT_PROBE', 'SPEAKER') or (o.type == 'CAMERA' and not KEEP_CAMERAS)
+    if drop or (o.type != 'CAMERA' and not wanted(o)):
+        bpy.data.objects.remove(o, do_unlink=True)
+if not any(o.type in ('MESH', 'CURVE', 'SURFACE', 'META', 'FONT') for o in bpy.data.objects):
+    raise RuntimeError('There is no object to export' + (': none of these is in the file: ' + ', '.join(KEEP) if KEEP else '.'))
+`;
+}
+
+const GLB_AFTER = (P) => `
+P = json.loads(${JSON.stringify(JSON.stringify(P))})
+import re, bmesh
+sc = bpy.context.scene
+dg = bpy.context.evaluated_depsgraph_get()
+GEOM = ('MESH', 'CURVE', 'SURFACE', 'META', 'FONT')
+def tri_count(o):
+    if o.type not in GEOM: return 0
+    try:
+        m = o.evaluated_get(dg).to_mesh(); m.calc_loop_triangles(); n = len(m.loop_triangles); o.evaluated_get(dg).to_mesh_clear(); return n
+    except Exception:
+        return 0
+def tree(o):
+    return [o] + [x for c in o.children for x in tree(c)]
+# The parts, as Model Viewer's Parts tab finds them: the top-level objects, skipping a single wrapper (one root
+# empty holding everything).
+level = [o for o in bpy.data.objects if o.parent is None and o.type != 'CAMERA']
+while len(level) == 1 and level[0].children and level[0].type not in GEOM:
+    level = list(level[0].children)
+parts = [o for o in level if any(x.type in GEOM for x in tree(o))]
+# Big pictures cost the visitor far more than geometry: scale every texture down to the longest side asked for.
+scaled = []
+for img in bpy.data.images:
+    # FILE / packed pictures are type IMAGE; a picture made in the script (bpy.data.images.new) is UV_TEST.
+    if img.type not in ('IMAGE', 'UV_TEST') or img.source == 'VIEWER': continue
+    try:
+        w, h = img.size
+    except Exception:
+        continue
+    if max(w, h) > P['max_tex'] > 0:
+        k = P['max_tex'] / max(w, h); img.scale(max(1, round(w * k)), max(1, round(h * k))); scaled.append(img.name)
+for o in bpy.data.objects: o.select_set(True)
+kw = dict(filepath=P['glb'], export_format='GLB', use_selection=False, export_apply=True, export_yup=True,
+          export_cameras=P['cameras'], export_lights=False, export_animations=True, export_extras=True,
+          export_image_format='WEBP' if P['webp'] else 'AUTO')
+if P['draco']:
+    kw.update(export_draco_mesh_compression_enable=True, export_draco_mesh_compression_level=6,
+              export_draco_position_quantization=14, export_draco_normal_quantization=10, export_draco_texcoord_quantization=12)
+bpy.ops.export_scene.gltf(**kw)
+used = {n.image.name for m in bpy.data.materials if m.use_nodes for n in m.node_tree.nodes if n.bl_idname == 'ShaderNodeTexImage' and n.image}
+tex = [{'name': i.name, 'w': i.size[0], 'h': i.size[1]} for i in bpy.data.images if i.name in used and i.size[0]]
+DEFAULT = re.compile(r'^(Cube|Cylinder|Sphere|UVSphere|Icosphere|Plane|Cone|Torus|Circle|Grid|Mesh|Object|Suzanne|Text|BezierCurve|BezierCircle|NurbsPath|NurbsCurve|Empty|mesh|node|Node)(\\.\\d{3}|_\\d+)?$')
+out_parts = []
+for o in parts:
+    objs = tree(o)
+    out_parts.append({'name': o.name, 'tris': sum(tri_count(x) for x in objs), 'objects': len([x for x in objs if x.type in GEOM]), 'default_name': bool(DEFAULT.match(o.name))})
+cams = [o.name for o in bpy.data.objects if o.type == 'CAMERA'] if P['cameras'] else []
+print('UPW_GLB ' + json.dumps({'parts': out_parts, 'textures': tex, 'scaled': scaled, 'cameras': cams, 'tris': sum(p['tris'] for p in out_parts),
+                               'animations': len(bpy.data.actions)}))
+# Two views to look at: assembled, then each part on its own layer (how the Parts tab takes it apart without rows).
+for o in [o for o in bpy.data.objects if o.type == 'CAMERA']: bpy.data.objects.remove(o, do_unlink=True)
+web_glass()
+meshes = [o for o in bpy.data.objects if o.type in GEOM]
+lo, hi = bounds(meshes)
+size = max(hi[i] - lo[i] for i in range(3)) or 1
+mid = mathutils.Vector([(lo[i] + hi[i]) / 2 for i in range(3)])
+root = bpy.data.objects.new('Preview', None); bpy.context.collection.objects.link(root)
+for o in level: o.parent = root
+root.scale = (2 / size,) * 3; root.location = -mid * (2 / size)
+bpy.context.view_layer.update()
+add_light_rig(1)
+sc.render.engine = EEVEE
+sc.render.resolution_x = sc.render.resolution_y = 640
+sc.render.film_transparent = True
+sc.view_settings.view_transform = 'Standard'
+sc.render.image_settings.file_format = 'PNG'; sc.render.image_settings.color_mode = 'RGBA'
+wd = bpy.data.worlds.new('W'); sc.world = wd; wd.use_nodes = True; wd.node_tree.nodes['Background'].inputs[1].default_value = 0.6
+cd = bpy.data.cameras.new('Cam'); cd.lens = 50; cam = bpy.data.objects.new('Cam', cd); bpy.context.collection.objects.link(cam); sc.camera = cam
+def shoot(name):
+    bpy.context.view_layer.update()
+    ms = [o for o in bpy.data.objects if o.type in GEOM]
+    l, h = bounds(ms); c = mathutils.Vector([(l[i] + h[i]) / 2 for i in range(3)]); s = max(h[i] - l[i] for i in range(3)) or 2
+    a = math.radians(35); e = math.radians(20); r = s * 2.1
+    cam.location = c + mathutils.Vector((r * math.sin(a) * math.cos(e), -r * math.cos(a) * math.cos(e), r * math.sin(e)))
+    cam.rotation_euler = (c - cam.location).to_track_quat('-Z', 'Y').to_euler()
+    sc.render.filepath = P['prev'] + '/' + name + '.png'
+    bpy.ops.render.render(write_still=True)
+shoot('a-assembled')
+if len(parts) > 1:
+    zs = []
+    for o in parts:
+        l, h = bounds([x for x in tree(o) if x.type in GEOM]); zs.append(((l[2] + h[2]) / 2, o))
+    gap = (hi[2] - lo[2] or size) * 0.45
+    for i, (_, o) in enumerate(sorted(zs, key=lambda t: t[0])):
+        o.location = o.location + mathutils.Vector((0, 0, i * gap))
+    shoot('b-apart')
+print('UPW_DONE')
+`;
+
+/**
+ * A web GLB for a Unyson+ page (Model Viewer): the model's objects keep their names and hierarchy, so the Parts tab can
+ * take it apart and the glass setting can find its glass; modifiers are applied; geometry is Draco-compressed and
+ * textures become WebP no larger than maxTexture. Its real size is kept (AR shows it life-size). Give a bpy script or
+ * a file (.blend, .glb, .gltf, .fbx, .obj, .stl, .ply, .usd). objects: only these (with their children). cameras:
+ * keep named cameras (for the camera stops of an explorable scene). Returns the parts, sizes, warnings and a preview.
+ */
+export async function blenderGlb({ script = null, file = null, out, draco = true, webp = true, maxTexture = 2048, cameras = false, objects = null, timeout = 600000 }) {
+  if (!script && !file) throw new Error('Give a Blender script (bpy) or a model file.');
+  if (file && !existsSync(file)) throw new Error(`No file at ${file}.`);
+  const glb = resolve(out || (file ? file.replace(/\.[^.\\/]+$/, '') + '.web.glb' : join(tmpdir(), `blender-web-${Date.now()}.glb`)));
+  if (file && resolve(file) === glb) throw new Error('Choose an output name that is not the input file.');
+  mkdirSync(join(glb, '..'), { recursive: true });
+  const prev = join(tmpdir(), `upw-bl-glb-${Date.now()}`);
+  mkdirSync(prev, { recursive: true });
+  const blend = file && extname(file).toLowerCase() === '.blend' ? resolve(file) : null;
+  const P = { glb: glb.replace(/\\/g, '/'), prev: prev.replace(/\\/g, '/'), draco: draco !== false, webp: webp !== false, max_tex: Math.max(0, Number(maxTexture) || 0), cameras: !!cameras };
+  try {
+    const log = await runBlender(wrapper({ script: exportSource({ script, file, blend, objects, cameras }), after: GLB_AFTER(P), clear: !blend }), timeout, blend);
+    const info = JSON.parse((log.match(/UPW_GLB (.+)/) || [, '{}'])[1]);
+    const bytes = statSync(glb).size;
+    const views = readdirSync(prev).filter((f) => f.endsWith('.png')).sort().map((f) => join(prev, f));
+    const preview = await sheet(views, glb.replace(/\.glb$/i, '') + '.preview.png', 640, 640);
+    const warnings = [];
+    const parts = info.parts || [];
+    if (parts.length < 2) warnings.push(`The model is one part${parts[0] ? ` ("${parts[0].name}")` : ''}: Model Viewer's Parts tab needs separate objects. Keep the pieces as separate objects in Blender (don't join them), each named for what it is.`);
+    const unnamed = parts.filter((p) => p.default_name).map((p) => p.name);
+    if (unnamed.length) warnings.push(`${unnamed.length} part(s) still have Blender's default names (${unnamed.slice(0, 6).map((n) => `"${n}"`).join(', ')}${unnamed.length > 6 ? ', …' : ''}): rename them for what they are (lid, strap, crystal) so the Parts and glass settings can name them.`);
+    if (info.tris > 150000) warnings.push(`${info.tris.toLocaleString()} triangles is heavy for a phone: aim for under 100,000 (a Decimate modifier, or fewer bevel segments).`);
+    if (bytes > 5e6) warnings.push(`The file is ${(bytes / 1e6).toFixed(1)} MB: large for a web page. Smaller textures (--max-texture 1024) or fewer triangles help.`);
+    const big = (info.textures || []).filter((t) => Math.max(t.w, t.h) > 2048);
+    if (big.length) warnings.push(`${big.length} texture(s) are over 2048 px.`);
+    return { glb, bytes, draco: P.draco, webp: P.webp, parts, tris: info.tris || 0, textures: info.textures || [], scaled: info.scaled || [], cameras: info.cameras || [], animations: info.animations || 0, warnings, preview };
+  } finally {
+    rmSync(prev, { recursive: true, force: true });
+  }
+}
+
+const LOOP_AFTER = (P) => `
+P = json.loads(${JSON.stringify(JSON.stringify(P))})
+sc = bpy.context.scene
+GEOM = ('MESH', 'CURVE', 'SURFACE', 'META', 'FONT')
+objs = [o for o in bpy.data.objects if o.type in GEOM + ('EMPTY', 'ARMATURE')]
+meshes = [o for o in objs if o.type in GEOM and not o.hide_render]
+if not meshes:
+    print('UPW_SCRIPT_ERROR ' + json.dumps('There is no object to render.')); sys.exit(3)
+sc.render.engine = EEVEE
+sc.render.resolution_x = P['w']; sc.render.resolution_y = P['h']; sc.render.resolution_percentage = 100
+sc.render.film_transparent = True
+sc.view_settings.view_transform = 'Standard'
+sc.render.image_settings.file_format = 'PNG'; sc.render.image_settings.color_mode = 'RGBA'
+try:
+    sc.eevee.taa_render_samples = 32
+except Exception:
+    pass
+web_glass()
+if sc.world is None:
+    wd = bpy.data.worlds.new('W'); sc.world = wd; wd.use_nodes = True; wd.node_tree.nodes['Background'].inputs[1].default_value = 0.5
+bpy.context.view_layer.update()
+n = P['frames']
+if P['mode'] in ('spin', 'swing'):
+    lo, hi = bounds(meshes)
+    mid = mathutils.Vector([(lo[i] + hi[i]) / 2 for i in range(3)])
+    size = max(hi[i] - lo[i] for i in range(3)) or 1
+    root = bpy.data.objects.new('Turntable', None); bpy.context.collection.objects.link(root)
+    for o in objs:
+        if o.parent is None and o is not root: o.parent = root
+    root.scale = (2 / size,) * 3
+    base = mathutils.Vector([-c * 2 / size for c in mid])
+    root.location = base
+    bpy.context.view_layer.update()
+    pts = []
+    dg = bpy.context.evaluated_depsgraph_get()
+    for o in meshes:
+        ev = o.evaluated_get(dg)
+        pts += [ev.matrix_world @ mathutils.Vector(c) for c in ev.bound_box]
+    half = max(abs(p.z) for p in pts)
+    # How far the object reaches across (x) and towards the camera (y) at any angle it will turn to: a full turn
+    # sweeps its whole radius, a sway only what it shows, so a swaying object can fill more of the picture.
+    if P['mode'] == 'spin':
+        radx = rady = max(math.hypot(p.x, p.y) for p in pts)
+    else:
+        radx = rady = 0
+        for k in range(13):
+            a = math.radians(P['swing']) * (k / 6 - 1)
+            ca, sa = math.cos(a), math.sin(a)
+            for p in pts:
+                radx = max(radx, abs(p.x * ca - p.y * sa)); rady = max(rady, abs(p.x * sa + p.y * ca))
+    cd = bpy.data.cameras.new('Cam'); cd.sensor_fit = 'VERTICAL'; cd.angle_y = math.radians(28); cd.clip_start = 0.01
+    cam = bpy.data.objects.new('Cam', cd); bpy.context.collection.objects.link(cam); sc.camera = cam
+    e = math.radians(P['elevation'])
+    tv = math.tan(cd.angle_y / 2); th = tv * P['w'] / P['h']
+    # Placed to one side, the object has less of the width to turn in: shift the lens and fit it in what is left.
+    # The object's middle moves 20% of the width off centre (to 30% or 70%), leaving 60% of the half-width to turn in.
+    # With a vertical sensor fit, Blender measures the shift in picture heights.
+    side = {'left': 1, 'right': -1}.get(P['align'], 0)
+    room = 1 - 0.4 * abs(side)
+    d = max(radx / (th * room), (half * math.cos(e) + rady * abs(math.sin(e))) / tv) * P['margin'] + rady
+    cd.shift_x = side * 0.2 * P['w'] / P['h']
+    cam.location = (0, -d * math.cos(e), d * math.sin(e))
+    cam.rotation_euler = (-cam.location).to_track_quat('-Z', 'Y').to_euler()
+    add_light_rig(0.9)
+    for i in range(n):
+        if P['mode'] == 'spin':
+            # A full turn in n steps: frame n would equal frame 1, so the video loops with no jump.
+            a = -math.radians(360) * i / n
+        else:
+            a = math.radians(P['swing']) * math.sin(2 * math.pi * i / n)
+        root.rotation_euler = (0, 0, a)
+        root.location = mathutils.Matrix.Rotation(a, 3, 'Z') @ base
+        sc.render.filepath = P['dir'] + '/f%04d' % (i + 1)
+        bpy.ops.render.render(write_still=True)
+else:
+    if sc.camera is None:
+        lo, hi = bounds(meshes); size = max(hi[i] - lo[i] for i in range(3)) or 2
+        c = mathutils.Vector([(lo[i] + hi[i]) / 2 for i in range(3)])
+        cd = bpy.data.cameras.new('Cam'); cam = bpy.data.objects.new('Cam', cd); bpy.context.collection.objects.link(cam); sc.camera = cam
+        cam.location = c + mathutils.Vector((0, -size * 2.2, size * 0.6))
+        cam.rotation_euler = (c - cam.location).to_track_quat('-Z', 'Y').to_euler()
+    add_light_rig(1)
+    ends = [k for act in bpy.data.actions for k in act.frame_range]
+    if ends and not REPORT.get('keep_frames'): sc.frame_start = int(min(ends)); sc.frame_end = int(max(ends))
+    for i in range(n):
+        t = sc.frame_start + (sc.frame_end - sc.frame_start) * i / max(1, n - 1)
+        sc.frame_set(int(t), subframe=t - int(t))
+        sc.render.filepath = P['dir'] + '/f%04d' % (i + 1)
+        bpy.ops.render.render(write_still=True)
+print('UPW_DONE')
+`;
+
+/**
+ * A looping hero video for a Unyson+ Section background: the model turning full circle (mode 'spin', which loops with
+ * no jump), swaying (mode 'swing', degrees each way), or its own animation (mode 'animation'; crossfade seconds blend
+ * its end into its start). Rendered with a transparent film and laid on the background: a colour ('#0d181a') or a
+ * picture file (fills the frame), or 'transparent' for a WebM with alpha only. align: 'center', 'left' or 'right'
+ * (room for the hero's words on the other side). Writes <out>.mp4 (H.264), <out>.webm (VP9) and <out>-poster.jpg.
+ */
+export async function blenderLoop({ script = null, file = null, out, mode = 'spin', seconds = 8, fps = 30, width = 1920, height = 1080, swing = 25, elevation = 12, margin = 1.15, align = 'center', background = '#0d181a', crossfade = 0, webm = true, crf = 23, timeout = 3600000 }) {
+  if (!script && !file) throw new Error('Give a Blender script (bpy) or a model file.');
+  if (file && !existsSync(file)) throw new Error(`No file at ${file}.`);
+  if (!['spin', 'swing', 'animation'].includes(mode)) throw new Error('mode is spin, swing or animation.');
+  const num = (v, d, lo, hi) => Math.max(lo, Math.min(hi, Number.isFinite(Number(v)) ? Number(v) : d));
+  const even = (v) => Math.round(v / 2) * 2;
+  const base = resolve(out || join(tmpdir(), `blender-loop-${Date.now()}.mp4`)).replace(/\.(mp4|webm)$/i, '');
+  mkdirSync(join(base, '..'), { recursive: true });
+  const transparent = String(background).toLowerCase() === 'transparent';
+  const picture = !transparent && !/^#?[0-9a-f]{6}$/i.test(String(background)) ? resolve(String(background)) : null;
+  if (picture && !existsSync(picture)) throw new Error(`background is a colour (#0d181a), "transparent" or a picture file; there is no file at ${picture}.`);
+  const fpsN = Math.round(num(fps, 30, 12, 60));
+  const fade = mode === 'animation' ? num(crossfade, 0, 0, 5) : 0;
+  const frames = Math.round(num(seconds, 8, 1, 60) * fpsN + fade * fpsN);
+  const dir = join(tmpdir(), `upw-bl-loop-${Date.now()}`);
+  mkdirSync(dir, { recursive: true });
+  const P = { dir: dir.replace(/\\/g, '/'), frames, w: even(num(width, 1920, 64, 3840)), h: even(num(height, 1080, 64, 3840)), mode, swing: num(swing, 25, 1, 180), elevation: num(elevation, 12, -80, 80), margin: num(margin, 1.15, 1, 4), align: ['left', 'right'].includes(align) ? align : 'center' };
+  const blend = file && extname(file).toLowerCase() === '.blend' ? resolve(file) : null;
+  const t0 = Date.now();
+  try {
+    await runBlender(wrapper({ script: file ? importScript(file) : script, after: LOOP_AFTER(P), clear: !blend }), timeout, blend);
+    const pngs = readdirSync(dir).filter((f) => f.endsWith('.png')).sort();
+    if (pngs.length !== frames) throw new Error(`Blender rendered ${pngs.length} of ${frames} frames.`);
+    const W = P.w, H = P.h, L = frames / fpsN;
+    // The background under the frames: a colour, or a picture scaled to fill and cropped.
+    const inputs = ['-framerate', String(fpsN), '-i', join(dir, 'f%04d.png')];
+    let bg = '';
+    if (transparent) bg = '[0:v]format=yuva420p[v]';
+    else if (picture) { inputs.push('-loop', '1', '-i', picture); bg = `[1:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1[b];[b][0:v]overlay=shortest=1:format=auto,format=yuv420p[v]`; }
+    else bg = `color=c=0x${String(background).replace('#', '')}:s=${W}x${H}:r=${fpsN}[b];[b][0:v]overlay=shortest=1:format=auto,format=yuv420p[v]`;
+    // An animation that does not end where it starts: blend its last \`fade\` seconds into its first, then drop them.
+    if (fade > 0) bg = bg.replace(/\[v\]$/, `[c];[c]split[x][y];[x]trim=start=${fade}:end=${L},setpts=PTS-STARTPTS[m];[y]trim=start=0:end=${fade},setpts=PTS-STARTPTS[h];[m][h]xfade=transition=fade:duration=${fade}:offset=${L - 2 * fade}[v]`);
+    const outs = {};
+    if (!transparent) {
+      outs.mp4 = base + '.mp4';
+      const r = await run(FFMPEG(), ['-y', '-v', 'error', ...inputs, '-filter_complex', bg, '-map', '[v]', '-an', '-c:v', 'libx264', '-preset', 'slow', '-crf', String(Math.round(num(crf, 23, 14, 40))), '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outs.mp4]);
+      if (!existsSync(outs.mp4)) throw new Error(`The MP4 could not be made:\n${r.out.slice(-800)}`);
+    }
+    if (webm || transparent) {
+      outs.webm = base + '.webm';
+      const r = await run(FFMPEG(), ['-y', '-v', 'error', ...inputs, '-filter_complex', bg, '-map', '[v]', '-an', '-c:v', 'libvpx-vp9', '-b:v', '0', '-crf', String(Math.round(num(crf, 23, 14, 40)) + 10), '-row-mt', '1', ...(transparent ? ['-pix_fmt', 'yuva420p'] : ['-pix_fmt', 'yuv420p']), outs.webm]);
+      if (!existsSync(outs.webm)) throw new Error(`The WebM could not be made:\n${r.out.slice(-800)}`);
+    }
+    // The poster: the video's first picture, shown while it loads and to visitors who turn motion off.
+    outs.poster = base + '-poster.jpg';
+    await run(FFMPEG(), ['-y', '-v', 'error', '-i', outs.mp4 || outs.webm, '-frames:v', '1', '-q:v', '3', outs.poster]);
+    // The preview shows the finished video (background and all) at four moments.
+    const picks = [];
+    for (let i = 0; i < 4; i++) {
+      const f = join(dir, `pv${i}.png`);
+      await run(FFMPEG(), ['-y', '-v', 'error', '-ss', String(r2((L - fade) * i / 4)), '-i', outs.mp4 || outs.webm, '-frames:v', '1', f]);
+      if (existsSync(f)) picks.push(f);
+    }
+    const preview = await sheet(picks, base + '.preview.png', W, H);
+    const sizes = Object.fromEntries(Object.entries(outs).map(([k, f]) => [k, statSync(f).size]));
+    const warnings = [];
+    const main = sizes.mp4 || sizes.webm;
+    if (main > 8e6) warnings.push(`The video is ${(main / 1e6).toFixed(1)} MB, which every visitor downloads: shorter (--seconds 6), smaller (1280 x 720) or a higher --crf (26) helps.`);
+    if (mode === 'animation' && !fade) warnings.push('Its own animation loops cleanly only if its last frame leads into its first: check the join, or add --crossfade 0.5.');
+    return { ...outs, sizes, frames: pngs.length, seconds: r2((frames - fade * fpsN) / fpsN), width: W, height: H, fps: fpsN, renderSeconds: Math.round((Date.now() - t0) / 1000), preview, warnings };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
