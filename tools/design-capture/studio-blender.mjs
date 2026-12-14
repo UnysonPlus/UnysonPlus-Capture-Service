@@ -609,7 +609,7 @@ export async function blenderFrames({ script = null, file = null, out, frames = 
 // ---------------------------------------------------------------------------------------------------------------
 
 /** The objects of a script or a file, ready to export: hidden objects, lights and (unless kept) cameras removed. */
-function exportSource({ script, file, blend, objects, cameras }) {
+function exportSource({ script, file, blend, objects, cameras, lights = false }) {
   const keep = Array.isArray(objects) && objects.length ? objects : null;
   const ext = file ? extname(file).toLowerCase() : '';
   if (file && ext !== '.blend' && !IMPORTERS[ext]) throw new Error(`Can't use ${ext} files: use .py, .blend, .glb, .gltf, .fbx, .obj, .stl, .ply or .usd (usdz, usdc).`);
@@ -625,8 +625,8 @@ def wanted(o):
     return False
 scene_objs = set(bpy.context.scene.objects)
 for o in list(bpy.data.objects):
-    drop = o not in scene_objs or o.hide_render or o.type in ('LIGHT', 'LIGHT_PROBE', 'SPEAKER') or (o.type == 'CAMERA' and not KEEP_CAMERAS)
-    if drop or (o.type != 'CAMERA' and not wanted(o)):
+    drop = o not in scene_objs or o.hide_render or o.type in ('LIGHT_PROBE', 'SPEAKER') or (o.type == 'LIGHT' and not ${lights ? 'True' : 'False'}) or (o.type == 'CAMERA' and not KEEP_CAMERAS)
+    if drop or (o.type not in ('CAMERA', 'LIGHT') and not wanted(o)):
         bpy.data.objects.remove(o, do_unlink=True)
 if not any(o.type in ('MESH', 'CURVE', 'SURFACE', 'META', 'FONT') for o in bpy.data.objects):
     raise RuntimeError('There is no object to export' + (': none of these is in the file: ' + ', '.join(KEEP) if KEEP else '.'))
@@ -647,6 +647,144 @@ def tri_count(o):
         return 0
 def tree(o):
     return [o] + [x for c in o.children for x in tree(c)]
+BAKED = {'objects': [], 'skipped': [], 'size': 0, 'seconds': 0, 'device': ''}
+def name_hit(name, pats):
+    n = re.sub(r'[\\s_.\\-]+', '', name.lower())
+    for p in pats:
+        q = re.sub(r'[\\s_.\\-]+', '', p.lower())
+        if q.endswith('*') and q[:-1] and n.startswith(q[:-1]): return True
+        if n == q or re.sub(r'\\d{3}$', '', n) == q: return True
+    return False
+def see_through(m):
+    if m is None: return False
+    # Blender 4.2+ marks every material 'HASHED' / 'DITHERED' by default, so only an explicit blend counts.
+    if getattr(m, 'surface_render_method', None) == 'BLENDED' or getattr(m, 'blend_method', 'OPAQUE') == 'BLEND': return True
+    if m.use_nodes:
+        for n in m.node_tree.nodes:
+            if n.bl_idname == 'ShaderNodeBsdfPrincipled':
+                t = n.inputs.get('Transmission Weight') or n.inputs.get('Transmission'); a = n.inputs.get('Alpha')
+                if (t is not None and not t.is_linked and t.default_value > 0.4) or (a is not None and not a.is_linked and a.default_value < 0.98): return True
+    return False
+def bake_lighting():
+    # Bake every light in the scene (lamps, sky, glowing surfaces, bounced light) into ONE picture spread over all the
+    # solid objects, so the web page draws the room with no lights at all: rich light that costs a phone nothing.
+    import numpy as np, time
+    t0 = time.time()
+    skip = P.get('no_bake') or []
+    targets, skipped = [], []
+    for o in list(bpy.data.objects):
+        if o.type not in GEOM: continue
+        if name_hit(o.name, skip) or (o.data and hasattr(o.data, 'materials') and o.data.materials and all(see_through(m) for m in o.data.materials)):
+            skipped.append(o.name); continue
+        targets.append(o)
+    if not targets: return
+    bpy.ops.object.select_all(action='DESELECT')
+    for o in targets:
+        if o.type == 'MESH' and o.data.users > 1: o.data = o.data.copy()  # a linked copy needs its own light
+        o.select_set(True)
+    bpy.context.view_layer.objects.active = targets[0]
+    bpy.ops.object.convert(target='MESH')  # applies modifiers (an Array would stack copies on one patch of the picture)
+    targets = [o for o in bpy.context.selected_objects if o.type == 'MESH']
+    bpy.ops.object.transform_apply(location=False, rotation=False, scale=True)
+    white = None
+    for o in targets:
+        if not o.data.materials:
+            if white is None:
+                white = bpy.data.materials.new('Plain'); white.use_nodes = True
+            o.data.materials.append(white)
+        uv = o.data.uv_layers.new(name='BakeUV') if 'BakeUV' not in o.data.uv_layers else o.data.uv_layers['BakeUV']
+        o.data.uv_layers.active = uv
+        for l in o.data.uv_layers: l.active_render = l.name != 'BakeUV' and l is o.data.uv_layers[0]
+    bpy.context.view_layer.objects.active = targets[0]
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.uv.smart_project(angle_limit=math.radians(60), island_margin=0.002)
+    bpy.ops.uv.average_islands_scale()
+    bpy.ops.uv.pack_islands(margin=0.003, rotate=True)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    S = int(P.get('bake_size') or 2048)
+    img = bpy.data.images.new('upw-baked-light-raw', S, S, alpha=False, float_buffer=True)
+    added = []
+    mats = {m for o in targets for m in o.data.materials if m}
+    for m in mats:
+        m.use_nodes = True
+        nt = m.node_tree
+        tn = nt.nodes.new('ShaderNodeTexImage'); tn.image = img
+        un = nt.nodes.new('ShaderNodeUVMap'); un.uv_map = 'BakeUV'
+        nt.links.new(un.outputs[0], tn.inputs[0]); nt.nodes.active = tn
+        added.append((m, tn, un))
+    sc.render.engine = 'CYCLES'
+    dev = 'CPU'
+    try:
+        prefs = bpy.context.preferences.addons['cycles'].preferences
+        for kind in ('OPTIX', 'CUDA', 'HIP', 'METAL', 'ONEAPI'):
+            try:
+                prefs.compute_device_type = kind; prefs.get_devices()
+                found = [d for d in prefs.devices if d.type == kind]
+                if found:
+                    for d in prefs.devices: d.use = d.type == kind
+                    sc.cycles.device = 'GPU'; dev = kind; break
+            except Exception:
+                pass
+    except Exception:
+        pass
+    sc.cycles.samples = int(P.get('bake_samples') or 256)
+    sc.render.bake.margin = 6
+    # Cycles bakes object by object, each a full start-up: one joined stand-in bakes everything in one pass.
+    bpy.ops.object.select_all(action='DESELECT')
+    copies = []
+    for o in targets:
+        c = o.copy(); c.data = o.data.copy(); c.parent = None
+        bpy.context.collection.objects.link(c); c.matrix_world = o.matrix_world.copy(); copies.append(c)
+        o.hide_render = True
+    for c in copies: c.select_set(True)
+    bpy.context.view_layer.objects.active = copies[0]
+    if len(copies) > 1: bpy.ops.object.join()
+    stand_in = bpy.context.view_layer.objects.active
+    bpy.ops.object.select_all(action='DESELECT'); stand_in.select_set(True)
+    bpy.ops.object.bake(type='COMBINED', use_clear=True, margin=6)
+    bpy.data.objects.remove(stand_in, do_unlink=True)
+    for o in targets: o.hide_render = False
+    # Linear light -> a picture: set the exposure (automatic, or the number given), roll off the highlights instead of
+    # clipping them, and encode for the screen. The web page shows these colours as they are.
+    px = np.empty(S * S * 4, dtype=np.float32); img.pixels.foreach_get(px); px = px.reshape(-1, 4)
+    rgb = np.maximum(px[:, :3], 0)
+    lum = rgb @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    lit = lum[lum > 1e-4]
+    ex = float(P.get('bake_exposure') or 0)
+    if ex <= 0:
+        # As lit in Blender (exposure 1), so dark rooms stay dark; only a scene far too dark to read is lifted.
+        key = float(np.exp(np.mean(np.log(lit + 1e-4)))) if lit.size else 0.18
+        ex = 1.0 if key >= 0.025 else min(4.0, 0.05 / max(key, 1e-4))
+    x = rgb * ex
+    W = 3.0
+    x = x * (1 + x / (W * W)) / (1 + x)
+    x = np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(np.clip(x, 0.0031308, None), 1 / 2.4) - 0.055)
+    out = np.concatenate([np.clip(x, 0, 1), np.ones((x.shape[0], 1), dtype=np.float32)], axis=1).astype(np.float32)
+    lm = bpy.data.images.new('upw-baked-light', S, S, alpha=False)
+    lm.pixels.foreach_set(out.ravel())
+    lm.pack()
+    bpy.data.images.remove(img)
+    for m, tn, un in added:
+        m.node_tree.nodes.remove(tn); m.node_tree.nodes.remove(un)
+    # One material for everything baked: the picture through BakeUV, flagged so the page draws it without lights.
+    bm = bpy.data.materials.new('Baked light')
+    bm.use_nodes = True
+    nt = bm.node_tree
+    bsdf = nt.nodes.get('Principled BSDF')
+    tn = nt.nodes.new('ShaderNodeTexImage'); tn.image = lm
+    nt.links.new(tn.outputs['Color'], bsdf.inputs['Base Color'])
+    bsdf.inputs['Roughness'].default_value = 1.0
+    bsdf.inputs['Metallic'].default_value = 0.0
+    bm['upw_baked'] = 1
+    for o in targets:
+        o.data.materials.clear(); o.data.materials.append(bm)
+        for l in [l for l in o.data.uv_layers if l.name != 'BakeUV']: o.data.uv_layers.remove(l)
+    for o in [o for o in bpy.data.objects if o.type == 'LIGHT']: bpy.data.objects.remove(o, do_unlink=True)
+    BAKED.update(objects=[o.name for o in targets], skipped=skipped, size=S, seconds=round(time.time() - t0, 1), device=dev, exposure=round(ex, 3))
+if P.get('bake'):
+    bake_lighting()
+for o in [o for o in bpy.data.objects if o.type == 'LIGHT']: bpy.data.objects.remove(o, do_unlink=True)
 # The parts, as Model Viewer's Parts tab finds them: the top-level objects, skipping a single wrapper (one root
 # empty holding everything).
 level = [o for o in bpy.data.objects if o.parent is None and o.type != 'CAMERA']
@@ -681,7 +819,33 @@ for o in parts:
     out_parts.append({'name': o.name, 'tris': sum(tri_count(x) for x in objs), 'objects': len([x for x in objs if x.type in GEOM]), 'default_name': bool(DEFAULT.match(o.name))})
 cams = [o.name for o in bpy.data.objects if o.type == 'CAMERA'] if P['cameras'] else []
 print('UPW_GLB ' + json.dumps({'parts': out_parts, 'textures': tex, 'scaled': scaled, 'cameras': cams, 'tris': sum(p['tris'] for p in out_parts),
-                               'animations': len(bpy.data.actions)}))
+                               'animations': len(bpy.data.actions), 'baked': BAKED if P.get('bake') else None}))
+if P.get('bake'):
+    # A baked scene is looked at through its own cameras, lit only by its picture (as the page draws it).
+    bm = bpy.data.materials.get('Baked light')
+    if bm:
+        nt = bm.node_tree; tn = [n for n in nt.nodes if n.bl_idname == 'ShaderNodeTexImage'][0]
+        em = nt.nodes.new('ShaderNodeEmission'); nt.links.new(tn.outputs['Color'], em.inputs['Color'])
+        nt.links.new(em.outputs[0], nt.nodes['Material Output'].inputs['Surface'])
+    web_glass()
+    sc.render.engine = EEVEE
+    sc.render.resolution_x, sc.render.resolution_y = 800, 450
+    sc.render.film_transparent = False
+    sc.view_settings.view_transform = 'Standard'
+    sc.render.image_settings.file_format = 'PNG'; sc.render.image_settings.color_mode = 'RGB'
+    wd = bpy.data.worlds.new('W'); sc.world = wd; wd.use_nodes = True; wd.node_tree.nodes['Background'].inputs[1].default_value = 0.25
+    shots = [o for o in bpy.data.objects if o.type == 'CAMERA'][:6]
+    if not shots:
+        meshes = [o for o in bpy.data.objects if o.type in GEOM]; l, h = bounds(meshes)
+        c = mathutils.Vector([(l[i] + h[i]) / 2 for i in range(3)]); s = max(h[i] - l[i] for i in range(3)) or 2
+        cd = bpy.data.cameras.new('Overview'); cam = bpy.data.objects.new('Overview', cd); bpy.context.collection.objects.link(cam)
+        cam.location = c + mathutils.Vector((s * 0.9, -s * 1.1, s * 0.7)); cam.rotation_euler = (c - cam.location).to_track_quat('-Z', 'Y').to_euler(); shots = [cam]
+    for i, cam in enumerate(shots):
+        sc.camera = cam
+        sc.render.filepath = P['prev'] + '/' + str(i) + '-' + re.sub(r'[^A-Za-z0-9-]+', '-', cam.name) + '.png'
+        bpy.ops.render.render(write_still=True)
+    print('UPW_DONE')
+    sys.stdout.flush(); sys.exit(0)
 # Two views to look at: assembled, then each part on its own layer (how the Parts tab takes it apart without rows).
 for o in [o for o in bpy.data.objects if o.type == 'CAMERA']: bpy.data.objects.remove(o, do_unlink=True)
 web_glass()
@@ -729,7 +893,8 @@ print('UPW_DONE')
  * a file (.blend, .glb, .gltf, .fbx, .obj, .stl, .ply, .usd). objects: only these (with their children). cameras:
  * keep named cameras (for the camera stops of an explorable scene). Returns the parts, sizes, warnings and a preview.
  */
-export async function blenderGlb({ script = null, file = null, out, draco = true, webp = true, maxTexture = 2048, cameras = false, objects = null, timeout = 600000 }) {
+export async function blenderGlb({ script = null, file = null, out, draco = true, webp = true, maxTexture = 2048, cameras = false, objects = null, bake = false, bakeSize = 2048, bakeSamples = 256, bakeExposure = 0, noBake = [], timeout = 600000 }) {
+  if (bake) cameras = true;
   if (!script && !file) throw new Error('Give a Blender script (bpy) or a model file.');
   if (file && !existsSync(file)) throw new Error(`No file at ${file}.`);
   const glb = resolve(out || (file ? file.replace(/\.[^.\\/]+$/, '') + '.web.glb' : join(tmpdir(), `blender-web-${Date.now()}.glb`)));
@@ -738,23 +903,28 @@ export async function blenderGlb({ script = null, file = null, out, draco = true
   const prev = join(tmpdir(), `upw-bl-glb-${Date.now()}`);
   mkdirSync(prev, { recursive: true });
   const blend = file && extname(file).toLowerCase() === '.blend' ? resolve(file) : null;
-  const P = { glb: glb.replace(/\\/g, '/'), prev: prev.replace(/\\/g, '/'), draco: draco !== false, webp: webp !== false, max_tex: Math.max(0, Number(maxTexture) || 0), cameras: !!cameras };
+  const P = { glb: glb.replace(/\\/g, '/'), prev: prev.replace(/\\/g, '/'), draco: draco !== false, webp: webp !== false, max_tex: Math.max(0, Number(maxTexture) || 0), cameras: !!cameras,
+    bake: !!bake, bake_size: [512, 1024, 2048, 4096].includes(Number(bakeSize)) ? Number(bakeSize) : 2048, bake_samples: Math.max(16, Math.min(4096, Number(bakeSamples) || 256)),
+    bake_exposure: Math.max(0, Number(bakeExposure) || 0), no_bake: (Array.isArray(noBake) ? noBake : String(noBake || '').split(',')).map((x) => String(x).trim()).filter(Boolean) };
+  if (bake && P.max_tex && P.max_tex < P.bake_size) P.max_tex = P.bake_size;
   try {
-    const log = await runBlender(wrapper({ script: exportSource({ script, file, blend, objects, cameras }), after: GLB_AFTER(P), clear: !blend }), timeout, blend);
+    const log = await runBlender(wrapper({ script: exportSource({ script, file, blend, objects, cameras, lights: !!bake }), after: GLB_AFTER(P), clear: !blend }), bake ? Math.max(timeout, 3600000) : timeout, blend);
     const info = JSON.parse((log.match(/UPW_GLB (.+)/) || [, '{}'])[1]);
     const bytes = statSync(glb).size;
     const views = readdirSync(prev).filter((f) => f.endsWith('.png')).sort().map((f) => join(prev, f));
-    const preview = await sheet(views, glb.replace(/\.glb$/i, '') + '.preview.png', 640, 640);
+    const preview = await sheet(views, glb.replace(/\.glb$/i, '') + '.preview.png', bake ? 800 : 640, bake ? 450 : 640);
     const warnings = [];
     const parts = info.parts || [];
-    if (parts.length < 2) warnings.push(`The model is one part${parts[0] ? ` ("${parts[0].name}")` : ''}: Model Viewer's Parts tab needs separate objects. Keep the pieces as separate objects in Blender (don't join them), each named for what it is.`);
+    if (bake && !(info.cameras || []).length) warnings.push('The scene has no cameras: add one Blender camera per stop (named for the place: "Overview", "Row F", "Screen") so the Explorable Scene can fly between them.');
+    if (bake && info.baked && !info.baked.objects.length) warnings.push('Nothing was baked: every object was skipped (see-through, or named in --no-bake).');
+    if (!bake && parts.length < 2) warnings.push(`The model is one part${parts[0] ? ` ("${parts[0].name}")` : ''}: Model Viewer's Parts tab needs separate objects. Keep the pieces as separate objects in Blender (don't join them), each named for what it is.`);
     const unnamed = parts.filter((p) => p.default_name).map((p) => p.name);
     if (unnamed.length) warnings.push(`${unnamed.length} part(s) still have Blender's default names (${unnamed.slice(0, 6).map((n) => `"${n}"`).join(', ')}${unnamed.length > 6 ? ', …' : ''}): rename them for what they are (lid, strap, crystal) so the Parts and glass settings can name them.`);
     if (info.tris > 150000) warnings.push(`${info.tris.toLocaleString()} triangles is heavy for a phone: aim for under 100,000 (a Decimate modifier, or fewer bevel segments).`);
     if (bytes > 5e6) warnings.push(`The file is ${(bytes / 1e6).toFixed(1)} MB: large for a web page. Smaller textures (--max-texture 1024) or fewer triangles help.`);
     const big = (info.textures || []).filter((t) => Math.max(t.w, t.h) > 2048);
     if (big.length) warnings.push(`${big.length} texture(s) are over 2048 px.`);
-    return { glb, bytes, draco: P.draco, webp: P.webp, parts, tris: info.tris || 0, textures: info.textures || [], scaled: info.scaled || [], cameras: info.cameras || [], animations: info.animations || 0, warnings, preview };
+    return { glb, bytes, draco: P.draco, webp: P.webp, parts, tris: info.tris || 0, textures: info.textures || [], scaled: info.scaled || [], cameras: info.cameras || [], animations: info.animations || 0, baked: info.baked || null, warnings, preview };
   } finally {
     rmSync(prev, { recursive: true, force: true });
   }
