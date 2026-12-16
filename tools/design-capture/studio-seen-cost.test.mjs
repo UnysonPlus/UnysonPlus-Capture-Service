@@ -1,7 +1,7 @@
 // Check scene's cost pass: which stretches of a live play cannot keep the screen's pace (costStretches).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { costStretches } from './studio-seen.mjs';
+import { costPieces, costStretches } from './studio-seen.mjs';
 
 // Frames at `ms` each from `a` to `b` seconds of scene time.
 const run = (a, b, ms, buffering = false) => { const out = []; for (let t = a; t < b; t += ms / 1000) out.push([t, ms, buffering]); return out; };
@@ -33,4 +33,11 @@ test('the worst stretch comes first', () => {
 test('a light second between two heavy ones keeps them apart', () => {
   const out = costStretches([...run(0, 1, 40), ...run(1, 2, 16.7), ...run(2, 3, 40)], 16.7);
   assert.equal(out.length, 2);
+});
+
+test('a video is sampled in pieces spread over it, a web scene is played through', () => {
+  assert.deepEqual(costPieces(12, true), [[0, 2], [4, 2], [8, 2]]);
+  assert.equal(costPieces(60, true).length, 8);
+  assert.deepEqual(costPieces(1.5, true), [[0, 1.5]]);
+  assert.deepEqual(costPieces(45, false), [[0, 30]]);
 });

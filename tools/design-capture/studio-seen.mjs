@@ -722,6 +722,13 @@ export function costStretches(frames, base) {
     .sort((a, b) => b.ms - a.ms);
 }
 
+/** What to play, as [from, seconds]: a web scene through (up to 30 s), a video in up to eight 2-second pieces spread over it. */
+export function costPieces(duration, video) {
+  if (!video) return [[0, Math.min(30, duration)]];
+  const n = Math.min(8, Math.max(1, Math.floor(duration / 4)));
+  return Array.from({ length: n }, (_, i) => [r2((duration / n) * i), Math.min(2, duration)]);
+}
+
 /**
  * Plays the scene live and reports where it cannot keep up. A web scene plays live for its visitors, on phones
  * slower than this computer, so a heavy stretch is a warning when it halves the frame rate here and a note when it
@@ -734,8 +741,7 @@ async function costIssues(page, scene) {
   if (!gpu || /swiftshader|software|llvmpipe|basic render/i.test(gpu)) return []; // no graphics card: every frame looks slow
   const duration = Number(scene.duration) || 6;
   const video = scene.mode === 'video';
-  // A web scene is played through (up to 30 s); a video in up to eight 2-second pieces spread over it.
-  const pieces = video ? Array.from({ length: Math.min(8, Math.max(1, Math.floor(duration / 4))) }, (_, i, a) => [r2((duration / a.length) * i), Math.min(2, duration)]) : [[0, Math.min(30, duration)]];
+  const pieces = costPieces(duration, video);
   const idle = await page.evaluate(playInPage, { secs: 0.6, idle: true });
   // The budget is 60 frames a second (most visitors' screens), or the screen's own pace when it is slower.
   const base = Math.max(1000 / 60, quantile(idle.map((f) => f[1]), 0.5) || 0);
