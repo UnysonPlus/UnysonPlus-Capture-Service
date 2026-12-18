@@ -113,7 +113,7 @@ const WORKERS = Math.max(1, Math.min(8, +process.env.STUDIO_RENDER_WORKERS || Ma
  */
 const PROXIES = join(OUT, '..', 'studio-render-proxies');
 async function sourceStamp(src) {
-  try { const r = await fetch(src, { method: 'HEAD' }); return `${r.headers.get('content-length') || ''}:${r.headers.get('last-modified') || ''}`; } catch { return ''; }
+  try { const r = await fetch(src, { method: 'HEAD' }); return { file: r.headers.get('x-upw-file') || '', stamp: `${r.headers.get('content-length') || ''}:${r.headers.get('last-modified') || ''}` }; } catch { return { file: '', stamp: '' }; }
 }
 async function videoProxies(scene, ffmpeg, job) {
   const none = { scene, close: () => {} };
@@ -138,7 +138,11 @@ async function videoProxies(scene, ffmpeg, job) {
   for (const l of vids) {
     if (!made.has(l.src)) {
       let input = l.src;
-      const key = createHash('sha1').update(input.startsWith('data:') ? input : `${input}|${await sourceStamp(input)}`).digest('hex').slice(0, 16);
+      // A local file is known by the file itself (x-upw-file, from withLocalMedia), not by its address: that address has
+      // a new port every run and a new number for every layer, so each render made all its copies again, one per layer
+      // (a 4-minute screencast: 9 GB a try, 2026-12-18).
+      const from = input.startsWith('data:') ? null : await sourceStamp(input);
+      const key = createHash('sha1').update(from ? `${from.file || input}|${from.stamp}` : input).digest('hex').slice(0, 16);
       const out = join(PROXIES, `${key}.mp4`);
       if (!existsSync(out)) {
         job.step = 'Preparing footage';
@@ -159,7 +163,7 @@ async function videoProxies(scene, ffmpeg, job) {
     }
   }
   if (![...made.values()].some(Boolean)) return none;
-  const server = createServer((req, res) => {
+  const serve = (req, res) => {
     const name = decodeURIComponent((req.url || '').split('?')[0].replace(/^\/p\//, ''));
     const file = join(PROXIES, name);
     if (!/^[0-9a-f]{16}\.mp4$/.test(name) || !existsSync(file)) { res.writeHead(404); res.end(); return; }
@@ -175,12 +179,16 @@ async function videoProxies(scene, ffmpeg, job) {
       res.writeHead(200, { ...cors, 'Content-Type': 'video/mp4', 'Content-Length': size, 'Accept-Ranges': 'bytes' });
       createReadStream(file).pipe(res);
     }
-  });
-  await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  const port = server.address().port;
-  for (const l of vids) { const p = made.get(l.src); if (p) l.src = `http://127.0.0.1:${port}/p/${p}`; }
+  };
+  // Four recordings per address, for the same reason as in withLocalMedia: Chrome's six connections to one address.
+  const servers = [];
+  for (let i = 0; i < vids.length; i++) {
+    if (i % 4 === 0) { const s = createServer(serve); await new Promise((r) => s.listen(0, '127.0.0.1', r)); servers.push(s); }
+    const p = made.get(vids[i].src);
+    if (p) vids[i].src = `http://127.0.0.1:${servers[servers.length - 1].address().port}/p/${p}`;
+  }
   job.step = '';
-  return { scene: copy, close: () => server.close() };
+  return { scene: copy, close: () => servers.forEach((s) => s.close()) };
 }
 
 /** What the Studio needs to know before offering video export. */

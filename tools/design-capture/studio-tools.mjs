@@ -5,6 +5,7 @@
 // the Studio's site (or from UPW_PLAYER_BASE).
 
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { copyFileSync, createReadStream, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { deflateRawSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
@@ -69,7 +70,7 @@ export async function withLocalMedia(scene, fn) {
   if (!files.size) return fn(scene);
   const { createServer } = await import('node:http');
   const types = { '.mp4': 'video/mp4', '.webm': 'video/webm', '.mov': 'video/quicktime', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.glb': 'model/gltf-binary' };
-  const server = createServer((req, res) => {
+  const serve = (req, res) => {
     // A page from the web may reach a server on this computer only after asking (Chrome's private network access).
     const allow = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Private-Network': 'true', 'Access-Control-Allow-Headers': 'range', 'Access-Control-Expose-Headers': 'Content-Range, Accept-Ranges, Content-Length' };
     if (req.method === 'OPTIONS') { res.writeHead(204, allow); return res.end(); }
@@ -78,7 +79,7 @@ export async function withLocalMedia(scene, fn) {
     const st = statSync(file), size = st.size, type = types[extname(file).toLowerCase()] || 'application/octet-stream';
     const m = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
     // The date lets a re-render tell a file replaced under the same name from the one it rendered before.
-    const head = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Last-Modified': st.mtime.toUTCString(), ...allow };
+    const head = { 'Content-Type': type, 'Accept-Ranges': 'bytes', 'Last-Modified': st.mtime.toUTCString(), 'X-Upw-File': createHash('sha1').update(file).digest('hex'), ...allow };
     if (m) {
       const a = m[1] ? Number(m[1]) : 0, b = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
       res.writeHead(206, { ...head, 'Content-Range': `bytes ${a}-${b}/${size}`, 'Content-Length': b - a + 1 });
@@ -86,22 +87,29 @@ export async function withLocalMedia(scene, fn) {
     }
     res.writeHead(200, { ...head, 'Content-Length': size });
     createReadStream(file).pipe(res);
-  });
-  await new Promise((ok) => server.listen(0, '127.0.0.1', ok));
-  const origin = `http://127.0.0.1:${server.address().port}`;
+  };
+  // Four files per address: Chrome opens at most six connections to one address, and footage standing at its start time
+  // keeps its own open, so a scene with more than six recordings waited for the rest for ever (2026-12-18).
+  const servers = [];
+  for (let i = 0; i < files.size; i += 4) {
+    const s = createServer(serve);
+    await new Promise((ok) => s.listen(0, '127.0.0.1', ok));
+    servers.push(s);
+  }
+  const at = (key) => `http://127.0.0.1:${servers[Math.floor(+/^\/m(\d+)\//.exec(key)[1] / 4)].address().port}${key}`;
   const fix = (list) => (list || []).forEach((l) => {
-    if (typeof l.src === 'string' && files.has(l.src)) l.src = origin + l.src;
-    if (l.model && files.has(l.model.src)) l.model.src = origin + l.model.src;
-    if (l.model && files.has(l.model.screen)) l.model.screen = origin + l.model.screen;
-    for (const p of l.poses || []) if (files.has(p.src)) p.src = origin + p.src;
-    for (const k of Object.keys(l.mouths || {})) if (files.has(l.mouths[k])) l.mouths[k] = origin + l.mouths[k];
-    for (const k of l.clips || []) if (k.params && files.has(k.params.src)) k.params.src = origin + k.params.src;
+    if (typeof l.src === 'string' && files.has(l.src)) l.src = at(l.src);
+    if (l.model && files.has(l.model.src)) l.model.src = at(l.model.src);
+    if (l.model && files.has(l.model.screen)) l.model.screen = at(l.model.screen);
+    for (const p of l.poses || []) if (files.has(p.src)) p.src = at(p.src);
+    for (const k of Object.keys(l.mouths || {})) if (files.has(l.mouths[k])) l.mouths[k] = at(l.mouths[k]);
+    for (const k of l.clips || []) if (k.params && files.has(k.params.src)) k.params.src = at(k.params.src);
     if (l.layers) fix(l.layers);
     if (l.item) fix([l.item]);
   });
   fix(copy.layers);
-  (copy.audio || []).forEach((a) => { if (files.has(a.src)) a.src = origin + a.src; });
-  try { return await fn(copy); } finally { server.close(); }
+  (copy.audio || []).forEach((a) => { if (files.has(a.src)) a.src = at(a.src); });
+  try { return await fn(copy); } finally { servers.forEach((s) => s.close()); }
 }
 
 /** The player's own validation and Check scene report. */
