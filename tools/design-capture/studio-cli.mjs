@@ -97,8 +97,8 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
                             3-8 sections and a numbered contact sheet; writes <video>.reference.json and .jpg
                             (--fit <seconds> stretches it to a new length, --scene <scene.json> adds it as markers
                             [--sections-only], --threshold 0.2 cut sensitivity, --no-sheet)
-  from-beats <reel.json>    A reel from a few lines: brand + beats (headline, photo, split, list, proof, logo, close) built
-                            into a full scene, words kept clear of the apps' buttons, the credit on the close frame;
+  from-beats <reel.json>    A reel from a few lines: brand + beats (headline, photo, split, list, proof, number, chart,
+                            timeline, logo, close) built into a full scene, words kept clear of the apps' buttons, the credit on the close frame;
                             --duration <s>, --rhythm <video.reference.json> (lengths snap to its moments), --music, --out
   breakdown <reel.mp4>      "How this reel was made" (16:9): the finished reel beside its storyboard, a highlight on the
                             beat on screen and a progress bar; steps from --beats <reel.beats.json> with --scene, or the

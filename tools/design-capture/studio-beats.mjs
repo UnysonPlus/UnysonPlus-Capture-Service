@@ -11,6 +11,9 @@
 //       { "kind": "split", "images": ["a.jpg", "b.jpg"], "text": "Pastry & food" },
 //       { "kind": "list", "text": "On the menu", "items": ["Coffee", "Pastry", "Lunch"] },
 //       { "kind": "proof", "text": "★ 4.8", "sub": "300+ reviews" },
+//       { "kind": "number", "text": "12,500+", "sub": "cups served" },
+//       { "kind": "chart", "text": "Cups a day", "labels": ["Mon", "Tue", "Wed"], "values": [80, 95, 140] },
+//       { "kind": "timeline", "text": "How we got here", "steps": [{ "label": "2019", "text": "First cart" }, { "label": "2024", "text": "Our own café" }] },
 //       { "kind": "close", "text": "Your Café", "lines": ["12 Main St", "@yourcafe"] } ] }
 //
 // Each kind is a complete, designed beat (layout, type, entrances, a held frame that stays alive), and every beat after
@@ -23,11 +26,26 @@
 // generated from it (scripts/build-skill.mjs): no imports, and nothing only a browser or only Node has.
 const r2 = (x) => Math.round(x * 100) / 100;
 const FORMATS = { '9x16': [9, 16], '1x1': [1, 1], '4x5': [4, 5], '16x9': [16, 9] };
-export const KINDS = ['headline', 'photo', 'split', 'list', 'proof', 'logo', 'close'];
-const LENGTH = { headline: 2.6, photo: 3.2, split: 3.6, list: 3.8, proof: 2.8, logo: 2.6, close: 4.5 };
+export const KINDS = ['headline', 'photo', 'split', 'list', 'proof', 'number', 'chart', 'timeline', 'logo', 'close'];
+const LENGTH = { headline: 2.6, photo: 3.2, split: 3.6, list: 3.8, proof: 2.8, number: 3.4, chart: 5, timeline: 5.5, logo: 2.6, close: 4.5 };
+const MOST_BARS = 8, MOST_POINTS = 24, MOST_STEPS = 6;
 const CREDIT = ['Made with', 'kinetic-scenes.unysonplus.com'];
 const isObj = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
 const isText = (v) => typeof v === 'string' && !!v.trim();
+/** A number as an AI may write it: 42, "42", "1,200", "$3.5" or "42%". NaN when it is not one. */
+const amount = (v) => {
+    if (typeof v === 'number')
+        return Number.isFinite(v) ? v : NaN;
+    const t = typeof v === 'string' ? v.replace(/[\s,%$€£¥₱₹]/g, '') : '';
+    return /^[-+]?(\d+\.?\d*|\.\d+)$/.test(t) ? Number(t) : NaN;
+};
+/** A timeline's steps; "2019: First cart" is read as a label and its words. */
+const stepsOf = (b) => (b.steps ?? []).map((st) => {
+    if (typeof st !== 'string')
+        return { label: st.label ?? '', text: st.text ?? '' };
+    const m = /^(.{1,24}?)\s*(?::\s|\s[–—-]\s)\s*(.+)$/.exec(st);
+    return m ? { label: m[1], text: m[2] } : { label: '', text: st };
+});
 /** True for a document written as an outline (it has beats, and no layers of its own). */
 export const isOutline = (doc) => isObj(doc) && Array.isArray(doc.beats) && !Array.isArray(doc.layers);
 /** Checks an outline; returns problems in plain words, each saying how to fix it (empty when it can be built). */
@@ -47,10 +65,10 @@ export function checkBeats(doc) {
         }
         if (!KINDS.includes(b.kind))
             problems.push(`${at}: unknown kind "${b.kind}" (use ${KINDS.join(', ')}).`);
-        for (const k of ['text', 'sub', 'image', 'bg', 'color'])
+        for (const k of ['text', 'sub', 'image', 'bg', 'color', 'prefix', 'unit', 'highlight'])
             if (b[k] !== undefined && b[k] !== null && typeof b[k] !== 'string')
                 problems.push(`${at}: "${k}" must be text in quotes.`);
-        for (const k of ['images', 'items', 'lines'])
+        for (const k of ['images', 'items', 'lines', 'labels'])
             if (b[k] !== undefined && (!Array.isArray(b[k]) || b[k].some((x) => typeof x !== 'string')))
                 problems.push(`${at}: "${k}" must be a list of texts, such as ["one", "two"].`);
         if (b.seconds !== undefined && !(Number(b.seconds) > 0 && Number(b.seconds) <= 120))
@@ -61,6 +79,36 @@ export function checkBeats(doc) {
             problems.push(`${at}: a split beat needs two "images".`);
         if (b.kind === 'list' && (!Array.isArray(b.items) || !b.items.length))
             problems.push(`${at}: a list beat needs "items".`);
+        if (b.kind === 'number' && !(typeof b.text === 'string' && /\d/.test(b.text)))
+            problems.push(`${at}: a number beat needs a number in "text", such as "12,500+" or "87%".`);
+        if (b.kind === 'chart') {
+            const most = b.chart === 'line' ? MOST_POINTS : MOST_BARS;
+            if (b.chart !== undefined && !['bars', 'line'].includes(b.chart))
+                problems.push(`${at}: "chart" must be "bars" or "line".`);
+            if (!Array.isArray(b.values) || b.values.length < 2)
+                problems.push(`${at}: a chart beat needs at least two "values", such as [12, 30, 45].`);
+            else if (b.values.some((v) => Number.isNaN(amount(v))))
+                problems.push(`${at}: every one of the chart's "values" must be a number, such as 42 (put "%" in "unit" and "$" in "prefix").`);
+            else {
+                if (b.values.length > most)
+                    problems.push(`${at}: a ${b.chart === 'line' ? 'line' : 'bar'} chart takes at most ${most} values${b.chart === 'line' ? '' : ' (use "chart": "line" for more)'}.`);
+                if (b.chart !== 'line' && b.values.some((v) => amount(v) < 0))
+                    problems.push(`${at}: bars cannot show values below zero (use "chart": "line").`);
+                if (b.chart !== 'line' && b.values.every((v) => amount(v) === 0))
+                    problems.push(`${at}: every value is zero, so there is nothing to show.`);
+            }
+            if (!Array.isArray(b.labels) || (Array.isArray(b.values) && b.labels.length !== b.values.length))
+                problems.push(`${at}: give the chart one of its "labels" for each of its "values", in the same order.`);
+        }
+        if (b.kind === 'timeline') {
+            const ok = (st) => isText(st) || (isObj(st) && (st.label === undefined || typeof st.label === 'string') && (st.text === undefined || typeof st.text === 'string') && (isText(st.label) || isText(st.text)));
+            if (!Array.isArray(b.steps) || b.steps.length < 2)
+                problems.push(`${at}: a timeline beat needs at least two "steps", such as { "label": "2019", "text": "First shop" }.`);
+            else if (b.steps.length > MOST_STEPS)
+                problems.push(`${at}: a timeline takes at most ${MOST_STEPS} steps; split it into two beats.`);
+            else if (!b.steps.every(ok))
+                problems.push(`${at}: each of the timeline's "steps" must be { "label": "2019", "text": "First shop" }.`);
+        }
         if (['headline', 'proof'].includes(b.kind) && !b.text)
             problems.push(`${at}: a ${b.kind} beat needs "text".`);
     });
@@ -74,8 +122,11 @@ export function checkBeats(doc) {
 /** Beat lengths: each beat's own (or its kind's default), scaled to `duration`, then snapped to the rhythm's moments. */
 /** Seconds it takes to read a beat once it has arrived. */
 const reading = (b) => {
-    const words = [b.text, b.sub, ...(b.kind === 'list' ? b.items ?? [] : []), ...(b.kind === 'close' ? b.lines ?? [] : [])].filter(isText).join(' ').split(/\s+/).filter(Boolean).length;
-    return 1.1 + words * 0.27;
+    const words = [b.text, b.sub, ...(b.kind === 'list' ? b.items ?? [] : []), ...(b.kind === 'close' ? b.lines ?? [] : []),
+        // A chart is looked at more than read: half a word for each bar, a third for each point of a line.
+        ...(b.kind === 'chart' ? Array(Math.ceil((b.values?.length ?? 0) / (b.chart === 'line' ? 3 : 2))).fill('x') : []),
+        ...(b.kind === 'timeline' ? stepsOf(b).flatMap((st) => [st.label, st.text]) : [])].filter(isText).join(' ').split(/\s+/).filter(Boolean).length;
+    return (b.kind === 'chart' || b.kind === 'timeline' ? 2.2 : b.kind === 'number' ? 1.8 : 1.1) + words * 0.27;
 };
 export function beatTimes(beats, { duration, rhythm } = {}) {
     // A beat is never shorter than it takes to read, whatever was asked for (unless the whole length is fixed).
@@ -213,6 +264,8 @@ export function beatsScene(doc, { duration, rhythm, title, music, picture = (s) 
     const MID = tall ? 46 : 50, WORDS = tall ? 74 : 80;
     const text = (name, value, box, style, start, end, clips, extra = {}) => layers.push({ id: id('t'), name, type: 'text', text: value, box, style: { fontFamily: b.font, color: b.fg, align: 'center', ...style }, start: r2(start), end: r2(end), clips, ...extra });
     const shape = (name, fill, box, start, end, clips, extra = {}) => layers.push({ id: id('s'), name, type: 'shape', shape: 'rect', fill, box, start: r2(start), end: r2(end), clips, ...extra });
+    /** A line; `d` runs from 0 to 100 across and down its box. */
+    const path = (name, d, box, start, end, clips, extra = {}) => layers.push({ id: id('p'), name, type: 'path', d, box, start: r2(start), end: r2(end), clips, ...extra });
     const image = (name, src, box, start, end, clips, extra = {}) => layers.push({ id: id('i'), name, type: 'image', src: picture(src), fit: 'cover', box, start: r2(start), end: r2(end), clips, ...extra });
     /** Blocks of words stacked round a height: the middle (in % of the stage) of each, from how tall each one is. */
     const stack = (centre, blocks) => {
@@ -233,18 +286,26 @@ export function beatsScene(doc, { duration, rhythm, title, music, picture = (s) 
         return [clip('tr-slash', s, 0.6, { direction: 'in', angle: 25, color: b.accent, glow: false })];
     };
     const full = { x: 50, y: 50, w: 100, h: 100 };
+    /** The clear area a chart or a timeline is drawn in, in % of the stage. */
+    const AREA = { l: MID - WORDS / 2, r: MID + WORDS / 2, t: tall ? 14 : 11, b: tall ? 73 : 89 };
     /**
      * What moves behind the words of a beat with no picture, a different one each time, so a video made only of words
      * does not sit on one flat wall. It keeps to the edges, where no words are.
      */
     let scenery = 0;
-    const backdrop = (s, e, on, last = false) => {
+    const backdrop = (s, e, on, last = false, calm = false) => {
         const ink = contrast(b.accent, on) >= 1.6 ? b.accent : readable(on, b.fg, b.bg);
         const len = e - s, go = s + 0.25;
         const move = (x, y, rotate = 0) => clip('drift', s, len, { x, y, scale: 1.18, rotate }, 'none');
         const round = { shape: 'ellipse' };
         const ring = (name, x, y, w, delay, opacity) => shape(name, 'transparent', { x, y, w, ratio: 1 }, s, e, [clip('pop', go + delay, 0.9), move(-4, -4)], { ...round, stroke: ink, strokeWidth: r2(0.5 * D), opacity });
         const glow = (x, y, dx, dy) => shape('Glow', `radial-gradient(circle, ${fade(ink, 0.32)} 0%, ${fade(ink, 0)} 68%)`, { x, y, w: r2(130 * D), ratio: 1 }, s, e, [clip('fade', go, 0.8), move(dx, dy)], round);
+        // Behind a chart or a timeline only a soft light: shapes there would read as part of the drawing.
+        if (calm) {
+            glow(scenery % 2 ? 6 : 94, 6, scenery % 2 ? 14 : -14, 12);
+            scenery++;
+            return;
+        }
         const k = last ? 3 : scenery++ % 4;
         if (k === 0) {
             glow(88, 10, -16, 10);
@@ -265,6 +326,150 @@ export function beatsScene(doc, { duration, rhythm, title, music, picture = (s) 
             if (!last)
                 shape('Dot', ink, { x: 84, y: tall ? 91 : 92, w: r2(8 * D), ratio: 1 }, s, e, [clip('pop', go + 0.35, 0.6), move(-40, -30)], round);
         }
+    };
+    /** Bars that grow, or a line that draws itself, with every number counting up as its bar or point arrives. */
+    const chart = (beat, { s, e, len, go, top, bottom, ink, faint, pick, wall }) => {
+        const values = beat.values.map(amount), labels = beat.labels, n = values.length;
+        const unit = beat.unit ? (/^[a-z]{2,}/i.test(beat.unit) ? ` ${beat.unit}` : beat.unit) : '';
+        const say = (v) => {
+            const [whole, dec] = Math.abs(v).toFixed(Math.min(2, `${v}`.split('.')[1]?.length ?? 0)).split('.');
+            return `${v < 0 ? '-' : ''}${beat.prefix ?? ''}${whole.replace(/\B(?=(\d{3})+(?!\d))/g, ',')}${dec ? `.${dec}` : ''}${unit}`;
+        };
+        const hi = Math.max(...values), named = beat.highlight ? labels.findIndex((l) => l.trim().toLowerCase() === beat.highlight.trim().toLowerCase()) : -1;
+        const star = named >= 0 ? named : values.indexOf(hi);
+        const { l, r } = AREA, width = r - l;
+        const small = tall ? 3.4 : 2.8;
+        const number = (name, v, box, fs, color, t, align = 'center') => text(name, v, box, { fontSize: size(fs), fontWeight: 700, lineHeight: 1.1, align, color }, s, e, [clip('fade', t, 0.25), clip('text-count', t, 0.8, undefined, 'power2.out')]);
+        if (beat.chart === 'line') {
+            // A line may start above zero (bars never do), so a small change on a big number still shows.
+            const lo = Math.min(...values), from = lo > 0 && lo > hi * 0.5 ? lo - (hi - lo) * 0.35 : Math.min(0, lo), span = hi - from || 1;
+            const each = Math.max(1, Math.ceil(n / (tall ? 5 : 8))), shown = labels.map((_, k) => k % each === 0 && (n - 1 - k >= each || k === n - 1) || k === n - 1);
+            const pad = width * 0.06, slot = ((width - pad * 2) / Math.max(1, shown.filter(Boolean).length - 1)) * W;
+            const fs = Math.min(tall ? 4 : 3.6, ...labels.filter((_, k) => shown[k]).map((t) => fit(t, 4, slot * 0.92, 2, { min: small }).size));
+            const base = bottom - fs * 2.4 * H - 1.5, high = top + 7 * H + 2, tallest = base - high;
+            const X = (k) => l + pad + (k * (width - pad * 2)) / (n - 1), Y = (v) => base - ((v - from) / span) * tallest;
+            const draw = Math.max(1.2, Math.min(3, len * 0.42));
+            [0, 1, 2, 3].forEach((k) => shape(`Grid ${k + 1}`, fade(ink, k ? 0.12 : 0.35), { x: l, y: r2(base - (tallest * k) / 3), w: width, h: 0.25, anchor: 'left' }, s, e, [clip('grow', go + k * 0.06, 0.6, { direction: 'in', axis: 'x', origin: 'start' })]));
+            const box = { x: r2((X(0) + X(n - 1)) / 2), y: r2(high + tallest / 2), w: r2(X(n - 1) - X(0)), h: r2(tallest) };
+            const pts = values.map((v, k) => [r2((k * 100) / (n - 1)), r2(((Y(v) - high) / tallest) * 100)]);
+            const line = `M ${pts.map((p) => p.join(' ')).join(' L ')}`;
+            path('Area', `${line} L 100 100 L 0 100 Z`, box, s, e, [clip('fade', go + 0.1 + draw, 0.7)], { stroke: 'transparent', fill: fade(pick, 0.16) });
+            path('Chart line', line, box, s, e, [clip('draw', go + 0.3, draw, { direction: 'in' }, 'none')], { stroke: pick, strokeWidth: size(1) });
+            // The line runs at an even speed along its own length, so each point is reached when that much of it is drawn.
+            const run = [0];
+            for (let k = 1; k < n; k++)
+                run.push(run[k - 1] + Math.hypot((X(k) - X(k - 1)) * W, (Y(values[k]) - Y(values[k - 1])) * (1 / H)));
+            /** The highest the line gets (smallest y) between two places across, so a value stands clear of it. */
+            const peak = (a, z) => {
+                let y = Infinity;
+                for (let k = 1; k < n; k++) {
+                    const from = Math.max(a, X(k - 1)), to = Math.min(z, X(k));
+                    if (from > to)
+                        continue;
+                    for (const at of [from, to])
+                        y = Math.min(y, Y(values[k - 1]) + ((at - X(k - 1)) / (X(k) - X(k - 1))) * (Y(values[k]) - Y(values[k - 1])));
+                }
+                return y;
+            };
+            values.forEach((v, k) => {
+                const t = go + 0.3 + (draw * run[k]) / (run[n - 1] || 1), key = k === star || k === n - 1 || k === 0;
+                if (key || n <= 10)
+                    shape(`Point ${k + 1}`, k === star ? pick : wall, { x: r2(X(k)), y: r2(Y(v)), w: size(k === star ? 2.6 : 1.8), ratio: 1 }, s, e, [clip('pop', t, 0.35)], { shape: 'ellipse', ...(k === star ? {} : { stroke: pick, strokeWidth: size(0.5) }) });
+                const vs = k === star ? (tall ? 5 : 4.8) : tall ? 4 : 3.8, half = (say(v).length * vs * 0.33) / W, cx = Math.max(l + half, Math.min(r - half, X(k)));
+                if (key || n <= (tall ? 5 : 8))
+                    number(`Value ${k + 1}`, say(v), { x: r2(cx), y: r2(Math.max(top + 2, Math.min(Y(v), peak(cx - half, cx + half)) - 4.6 * H)) }, vs, k === star && contrast(pick, wall) >= 4.5 ? pick : ink, t);
+                if (shown[k]) {
+                    const f = fit(labels[k], fs, slot * 0.92, 2, { min: fs });
+                    text(`Label ${k + 1}`, f.text, { x: r2(X(k)), y: r2(base + 1.5 + fs * 1.2 * H * 0.5 * f.lines) }, { fontSize: size(fs), fontWeight: 500, lineHeight: 1.2, color: faint }, s, e, [clip('fade', t, 0.4)]);
+                }
+            });
+            return;
+        }
+        const step = Math.max(0.12, Math.min(0.5, (len - 3) / n)), slot = width / n;
+        const dim = mix(wall, ink, 0.34);
+        const inSlot = (t, max, lines) => { const f = fit(t, max, slot * W * 0.94, lines, { min: small }); return { ...f, ok: f.lines <= lines && fit(t, small, slot * W * 0.94, lines, { min: 1 }).size === small }; };
+        const names = labels.map((t) => inSlot(t, tall ? 4 : 3.8, 2)), nums = values.map((v) => inSlot(say(v), tall ? 5.4 : 5.2, 1));
+        if (names.every((f) => f.ok) && nums.every((f) => f.ok)) {
+            const fs = Math.min(...names.map((f) => f.size)), vs = Math.min(...nums.map((f) => f.size));
+            const base = bottom - fs * 2.4 * H - 2, tallest = base - top - vs * 1.3 * H - 1.5, w = r2(Math.min(slot * 0.62, tall ? 16 : 13));
+            shape('Baseline', fade(ink, 0.35), { x: l, y: r2(base), w: width, h: 0.3, anchor: 'left' }, s, e, [clip('grow', go, 0.6, { direction: 'in', axis: 'x', origin: 'start' })]);
+            values.forEach((v, k) => {
+                const x = r2(l + slot * (k + 0.5)), h = Math.max(0.6, (v / hi) * tallest), t = go + 0.2 + k * step, f = fit(labels[k], fs, slot * W * 0.94, 2, { min: fs });
+                shape(`Bar ${k + 1}`, k === star ? pick : dim, { x, y: r2(base - h / 2), w, h: r2(h) }, s, e, [clip('grow', t, 0.9, { direction: 'in', axis: 'y', origin: 'end' }, 'power3.out')]);
+                number(`Value ${k + 1}`, say(v), { x, y: r2(base - h - 1.2 - vs * 0.6 * H) }, vs, k === star && contrast(pick, wall) >= 4.5 ? pick : ink, t + 0.25);
+                text(`Label ${k + 1}`, f.text, { x, y: r2(base + 2 + fs * 0.6 * f.lines * H) }, { fontSize: size(fs), fontWeight: k === star ? 700 : 500, lineHeight: 1.2, color: k === star ? ink : faint }, s, e, [clip('fade', t, 0.4)]);
+            });
+            return;
+        }
+        // Long names or narrow columns: the bars lie down, each with its name above it.
+        const row = Math.min((bottom - top) / n, tall ? 13 : 16), y0 = (top + bottom) / 2 - (row * n) / 2;
+        const fs = Math.max(small, Math.min(tall ? 4.4 : 4, (row * 0.4) / H)), vs = Math.min(fs * 1.15, (row * 0.42) / H);
+        const room = Math.max(...values.map((v) => fit(say(v), vs, 999, 1).size * say(v).length * 0.68)) / W + 2;
+        values.forEach((v, k) => {
+            const y = y0 + row * k, w = Math.max(0.6, (v / hi) * (width - room)), t = go + 0.2 + k * step, bh = row * 0.34, by = r2(y + row * 0.68), f = fit(labels[k], fs, wide(), 1, { min: small });
+            text(`Label ${k + 1}`, f.text, { x: l, y: r2(y + row * 0.26), w: width, anchor: 'left' }, { fontSize: size(f.size), fontWeight: k === star ? 700 : 500, lineHeight: 1.1, align: 'left', color: k === star ? ink : faint }, s, e, [clip('fade', t, 0.4)]);
+            shape(`Bar ${k + 1}`, k === star ? pick : dim, { x: l, y: by, w: r2(w), h: r2(bh), anchor: 'left' }, s, e, [clip('grow', t, 0.9, { direction: 'in', axis: 'x', origin: 'start' }, 'power3.out')]);
+            number(`Value ${k + 1}`, say(v), { x: r2(l + w + 1.5), y: by, anchor: 'left' }, vs, k === star && contrast(pick, wall) >= 4.5 ? pick : ink, t + 0.25, 'left');
+        });
+    };
+    const wide = () => WORDS * W;
+    /** Moments along a line: it draws from one to the next, and each arrives as the line reaches it. */
+    const timeline = (beat, { s, e, len, go, top, bottom, ink, pick, wall }) => {
+        const steps = stepsOf(beat), n = steps.length;
+        const { l, r } = AREA, gapT = Math.max(0.35, Math.min(1.5, (len - 2.4) / n));
+        const run = Math.min(0.75, gapT * 0.8); // how long the line takes to reach the next moment
+        const head = contrast(pick, wall) >= 4.5 ? pick : ink, labelled = steps.some((st) => st.label);
+        const track = fade(ink, 0.18);
+        const dot = (k, x, y, t) => {
+            shape(`Dot ${k + 1}`, pick, { x: r2(x), y: r2(y), w: size(tall ? 3.4 : 3), ratio: 1 }, s, e, [clip('pop', t, 0.45)], { shape: 'ellipse' });
+            shape(`Halo ${k + 1}`, 'transparent', { x: r2(x), y: r2(y), w: size(tall ? 6 : 5.4), ratio: 1 }, s, e, [clip('pop', t + 0.1, 0.5)], { shape: 'ellipse', stroke: fade(pick, 0.5), strokeWidth: size(0.4) });
+        };
+        if (format === '16x9') {
+            const slot = (r - l) / n, room = slot * W * 0.9, x = (k) => l + slot * (k + 0.5);
+            const ls = Math.min(6, ...steps.filter((st) => st.label).map((st) => fit(st.label, 6, room, 1, { min: 3 }).size));
+            const ts = Math.min(4.4, ...steps.filter((st) => st.text).map((st) => fit(st.text, 4.4, room, 4, { min: 2.8 }).size));
+            const rows = steps.map((st) => (st.text ? fit(st.text, ts, room, 4, { min: ts }) : null)), most = Math.max(0, ...rows.map((f) => (f ? f.lines : 0)));
+            const above = labelled ? ls * 1.1 + 4.5 : 3, below = 5 + most * ts * 1.3, y = top + Math.max(0, (bottom - top - above - below) / 2) + above;
+            shape('Track', track, { x: r2(x(0)), y: r2(y), w: r2(x(n - 1) - x(0)), h: 0.5, anchor: 'left' }, s, e, [clip('fade', go, 0.4)]);
+            steps.forEach((st, k) => {
+                const t = go + 0.2 + k * gapT, f = rows[k];
+                if (k)
+                    shape(`Line ${k}`, pick, { x: r2(x(k - 1)), y: r2(y), w: r2(slot), h: 0.7, anchor: 'left' }, s, e, [clip('grow', t - run, run, { direction: 'in', axis: 'x', origin: 'start' }, 'power1.inOut')]);
+                dot(k, x(k), y, t);
+                if (st.label)
+                    text(`When ${k + 1}`, st.label, { x: r2(x(k)), y: r2(y - 4.5 - ls * 0.55) }, { fontSize: size(ls), fontWeight: 800, lineHeight: 1.1, color: head }, s, e, [clip('stack-in', t + 0.1, 0.5)]);
+                if (f)
+                    text(`What ${k + 1}`, f.text, { x: r2(x(k)), y: r2(y + 5 + f.lines * ts * 0.65) }, { fontSize: size(ts), fontWeight: 500, lineHeight: 1.3, color: ink }, s, e, [clip('fade', t + 0.25, 0.5)]);
+            });
+            return;
+        }
+        // Upright and square formats: the line runs down, the words beside it.
+        const x = l + 3, tx = x + (tall ? 7 : 6), room = (r - tx) * W;
+        let ls = tall ? 6 : 5.4, ts = tall ? 4.8 : 4.2, rows = [], hs = [], total = 0;
+        for (;;) {
+            rows = steps.map((st) => (st.text ? fit(st.text, ts, room, 3, { min: ts }) : null));
+            hs = steps.map((st, k) => ((st.label ? ls * 1.15 : 0) + (rows[k] ? rows[k].lines * ts * 1.25 : 0)) * H);
+            total = hs.reduce((a, v) => a + v, 0) + (n - 1) * 3.2;
+            if (total <= bottom - top || ts <= 2.8)
+                break;
+            ls *= 0.95;
+            ts *= 0.95;
+        }
+        const gap = n > 1 ? Math.min(7, 3.2 + Math.max(0, bottom - top - total) / (n - 1)) : 0, all = total + (gap - 3.2) * (n - 1);
+        let y = top + Math.max(0, (bottom - top - all) / 2);
+        // Each dot stands beside the first line of its moment.
+        const at = hs.map((h, k) => { const here = y; y += h + gap; return { y: here, dot: here + ((steps[k].label ? ls * 1.15 : ts * 1.25) * H) / 2 }; });
+        shape('Track', track, { x: r2(x), y: r2((at[0].dot + at[n - 1].dot) / 2), w: size(0.6), h: r2(at[n - 1].dot - at[0].dot) }, s, e, [clip('fade', go, 0.4)]);
+        steps.forEach((st, k) => {
+            const t = go + 0.2 + k * gapT, f = rows[k], lh = st.label ? ls * 1.15 * H : 0;
+            if (k)
+                shape(`Line ${k}`, pick, { x: r2(x), y: r2((at[k - 1].dot + at[k].dot) / 2), w: size(0.8), h: r2(at[k].dot - at[k - 1].dot) }, s, e, [clip('grow', t - run, run, { direction: 'in', axis: 'y', origin: 'start' }, 'power1.inOut')]);
+            dot(k, x, at[k].dot, t);
+            if (st.label)
+                text(`When ${k + 1}`, st.label, { x: r2(tx), y: r2(at[k].y + lh / 2), w: r2(r - tx), anchor: 'left' }, { fontSize: size(ls), fontWeight: 800, lineHeight: 1.1, align: 'left', color: head }, s, e, [clip('slide', t + 0.1, 0.5, { direction: 'in', from: 'left', distance: 20 })]);
+            if (f)
+                text(`What ${k + 1}`, f.text, { x: r2(tx), y: r2(at[k].y + lh + (f.lines * ts * 1.25 * H) / 2), w: r2(r - tx), anchor: 'left' }, { fontSize: size(ts), fontWeight: 500, lineHeight: 1.25, align: 'left', color: ink }, s, e, [clip('fade', t + 0.25, 0.5)]);
+        });
     };
     doc.beats.forEach((beat, i) => {
         const { start: s, end: e } = times[i];
@@ -350,6 +555,53 @@ export function beatsScene(doc, { duration, rhythm, title, music, picture = (s) 
                 text('Proof', h.text, { x: MID, y, w: WORDS }, { fontSize: size(h.size), fontWeight: 800, lineHeight: 1.05, letterSpacing: -0.03, color: ink, ...accent }, s, e, [clip('text-slam', enter, 0.7), hold()]);
                 if (u)
                     text('Line', u.text, { x: MID, y: ys, w: WORDS }, { fontSize: size(u.size), fontWeight: 600, lineHeight: 1.3, color: ink, ...accent }, s, e, [clip('text-tracking', later, 0.9)]);
+                break;
+            }
+            case 'number': {
+                shape('Background', wall, full, s, e, arrive(i, s));
+                backdrop(s, e, wall);
+                const value = plain(beat.text), count = Math.min(1.8, Math.max(1, len * 0.45));
+                // A percentage fills a ring as it counts; any other number stands on its own.
+                const part = /^\s*(\d+(?:\.\d+)?)\s*%\s*$/.exec(value), share = part ? Number(part[1]) / 100 : 0;
+                const ring = !!part && share > 0 && share <= 1;
+                const inkN = contrast(b.accent, wall) >= 3 ? b.accent : ink;
+                const ringH = tall ? 50 * H : 50; // the ring's height in % of the stage
+                const room = ring ? (ringH / H) * 0.68 : wide;
+                const h = fit(value, ring ? 17 : tall ? 26 : 30, room, 1, { spacing: -0.03, min: 4 });
+                const u = beat.sub ? fit(beat.sub, 5.6, wide, tall ? 3 : 2) : null;
+                const [y, ys] = stack(tall ? 44 : 49, [ring ? { size: ringH / H, lines: 1, lh: 1 } : { ...h, lh: 1.05 }, ...(u ? [{ ...u, lh: 1.3, gap: 4 }] : [])]);
+                if (ring) {
+                    const a = share * Math.PI * 2, end = `${r2(50 + 46 * Math.sin(a))} ${r2(50 - 46 * Math.cos(a))}`;
+                    const box = { x: MID, y, w: r2(ringH / H / W), ratio: 1 };
+                    shape('Track', 'transparent', { ...box, w: r2(box.w * 0.92) }, s, e, [clip('fade', enter, 0.4)], { shape: 'ellipse', stroke: fade(ink, 0.16), strokeWidth: size(2.6) });
+                    path('Ring', share >= 0.999 ? 'M 50 4 A 46 46 0 1 1 50 96 A 46 46 0 1 1 50 4' : `M 50 4 A 46 46 0 ${share > 0.5 ? 1 : 0} 1 ${end}`, box, s, e, [clip('draw', enter + 0.2, count, { direction: 'in' }, 'power2.out')], { stroke: inkN, strokeWidth: size(2.6) });
+                }
+                text('Number', h.text, { x: MID, y, w: WORDS }, { fontSize: size(h.size), fontWeight: 800, lineHeight: 1.05, letterSpacing: -0.03, color: ring ? ink : inkN }, s, e, [clip('fade', enter + 0.1, 0.3), clip('text-count', enter + 0.2, count, undefined, 'power2.out'), hold()]);
+                if (u)
+                    text('Line', u.text, { x: MID, y: ys, w: WORDS }, { fontSize: size(u.size), fontWeight: 600, lineHeight: 1.3, color: ink, ...accent }, s, e, [clip('text-rise', enter + Math.min(0.9, count * 0.6), 0.7, { direction: 'in', by: 'words', stagger: 0.05 })]);
+                break;
+            }
+            case 'chart':
+            case 'timeline': {
+                shape('Background', wall, full, s, e, arrive(i, s));
+                backdrop(s, e, wall, false, true);
+                const pick = contrast(b.accent, wall) >= 1.6 ? b.accent : ink, faint = quiet(ink, wall);
+                let top = AREA.t, bottom = AREA.b;
+                if (beat.text) {
+                    const h = fit(beat.text, tall ? 8 : 7.5, wide, 2, { spacing: -0.01 }), hh = h.size * h.lines * 1.08 * H;
+                    text('Title', h.text, { x: MID, y: r2(top + hh / 2), w: WORDS }, { fontSize: size(h.size), fontWeight: 800, lineHeight: 1.08, letterSpacing: -0.01, color: ink, ...accent }, s, e, [clip('text-rise', enter, 0.7, { direction: 'in', by: 'words', stagger: 0.06 })]);
+                    top += hh + 5;
+                }
+                if (beat.sub) {
+                    const u = fit(beat.sub, tall ? 3.8 : 3.4, wide, 2), hh = u.size * u.lines * 1.3 * H;
+                    text('Line', u.text, { x: MID, y: r2(bottom - hh / 2), w: WORDS }, { fontSize: size(u.size), fontWeight: 500, lineHeight: 1.3, color: b.muted || faint, ...accent }, s, e, [clip('fade', enter + 1, 0.5)]);
+                    bottom -= hh + 3;
+                }
+                const go = enter + (beat.text ? 0.4 : 0.1);
+                if (beat.kind === 'chart')
+                    chart(beat, { s, e, len, go, top, bottom, ink, faint, pick, wall });
+                else
+                    timeline(beat, { s, e, len, go, top, bottom, ink, pick, wall });
                 break;
             }
             case 'logo': {
