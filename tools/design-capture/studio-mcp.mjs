@@ -498,6 +498,34 @@ ${r.parts.map((p, i) => `${i + 1}. ${p.from}-${p.to} s (${p.why})${p.title ? `: 
     },
   },
   {
+    name: 'scene_from_website',
+    description: `Start a video from a website address. Opens the site in the kit's browser and saves, in a folder: site.json (its real words: title, headline, section names, paragraphs, the call-to-action button; its colours, fonts and logo address) and its pictures (page.jpg the whole page 1440 wide, phone.jpg the whole page on a phone, top.jpg and next.jpg the first two screens). Then builds a starter scene in its colours and font, every word taken from the page: the real page in a browser window with its address in the bar, opening on its header and scrolling at a natural speed, the headline, the page again further down, its own section names, and its call to action. Look at the returned screenshot, then make the scene yours: the person's angle, a voice-over (voice_over), music, more beats (keep site.json's words; never invent claims, prices or numbers). Keep a website looking like a website: header first, the bar with the address on screen while it scrolls. Hand it over with project_save; do not render until asked. No AI needed; takes about a minute.`,
+    inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'The website address (https://...).' }, format: { type: 'string', enum: ['9x16', '1x1', '4x5', '16x9'], description: 'Default 16x9. 9x16 and 4x5 show the phone view of the page.' }, out: { type: 'string', description: 'The folder for site.json, the pictures and scene.json (default website-<host> where the kit runs).' }, scene: { type: 'boolean', description: 'Build the starter scene (default true); false only reads the site.' } }, required: ['url'] },
+    run: async (a) => {
+      const w = await import('./studio-website.mjs');
+      const fs = await import('node:fs');
+      const { join } = await import('node:path');
+      const site = await w.readWebsite(a.url, a.out);
+      const f = site.facts;
+      const lines = [
+        `Read ${f.url} into ${site.dir}`,
+        `Name: ${w.siteName(f)} · Headline: ${f.headline || '(none)'} · Call to action: ${f.cta || '(none)'}`,
+        `Colours: page ${f.colors?.background}, headline ${f.colors?.headline}, hero ${f.heroBackground || '-'}, accent ${f.accent || '-'} · Fonts: ${f.fonts?.headline} / ${f.fonts?.body}`,
+        `Pictures: ${Object.entries(site.files).map(([k, v]) => `${k}.jpg ${v.width}x${v.height}${v.cut ? ' (page cut there)' : ''}`).join(', ')}`,
+        `All its words: ${join(site.dir, 'site.json')}`,
+      ];
+      if (a.scene !== false) {
+        const r = w.websiteScene(site, { format: a.format || '16x9' });
+        const out = join(site.dir, 'scene.json');
+        fs.writeFileSync(out, JSON.stringify(r.scene, null, 2));
+        const c = await tools.checkScene(r.scene);
+        lines.push(`Starter scene: ${out} (${r.scene.duration} s, ${r.scene.layers.length} layers; ${r.scene.markers.map((m) => `${m.t} s ${m.label}`).join(' · ')})`,
+          c.errors.length ? `Can't be played:\n- ${c.errors.join('\n- ')}` : c.issues.length ? `Check scene, ${c.issues.length} note(s):\n- ${c.issues.join('\n- ')}` : 'Check scene: no issues.');
+      }
+      return [text(lines.join('\n')), text('The top of the page:'), { type: 'image', mimeType: 'image/jpeg', data: fs.readFileSync(site.files.top.path).toString('base64') }];
+    },
+  },
+  {
     name: 'scene_breakdown',
     description: `Make a "how this reel was made" video (16:9): the finished reel playing beside its storyboard, one card per beat (number, kind, words, start time), a highlight that moves to the beat on screen, and a progress bar. Needs the reel as a video file: if it has not been rendered, say so and ask before rendering (never render unasked). Steps come from beats_path + scene_path (from scene_from_beats), else the scene's markers, else a rhythm_path from video_reference. Writes a scene and runs Check scene; look at scene_stills, then hand it over with project_save.`,
     inputSchema: { type: 'object', properties: { video: { type: 'string', description: 'The finished reel (MP4/WebM).' }, scene_path: { type: 'string' }, beats_path: { type: 'string' }, rhythm_path: { type: 'string' }, title: { type: 'string', description: 'Default "How this reel was made".' }, accent: { type: 'string', description: 'Highlight colour (default the Unyson+ green).' }, out: { type: 'string' } }, required: ['video'] },

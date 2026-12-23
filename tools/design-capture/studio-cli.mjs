@@ -28,6 +28,7 @@
 //   node studio-cli.mjs voice <recording folder> [--voice <id>] [--file narration.json]
 //   node studio-cli.mjs guide <recording folder> [--title "…"] [--file narration.json] [--accent #hex]
 //   node studio-cli.mjs reference <video.mp4> [--fit 30] [--scene scene.json] [--sections-only] [--threshold 0.2]
+//   node studio-cli.mjs from-website <https://...> [--format 9x16] [--out folder] [--read-only]
 //   node studio-cli.mjs from-beats <reel.beats.json> [--duration 20] [--rhythm video.reference.json] [--music file] [--out scene.json]
 //   node studio-cli.mjs breakdown <reel.mp4> [--scene s.json --beats b.json | --rhythm r.json] [--title "…"] [--accent #hex] [--out f.json]
 //   node studio-cli.mjs blender model|render <script.py> [--out file] [--project name] [--seconds 4 --fps 30 --width 1080 --height 1080]
@@ -97,6 +98,8 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
                             3-8 sections and a numbered contact sheet; writes <video>.reference.json and .jpg
                             (--fit <seconds> stretches it to a new length, --scene <scene.json> adds it as markers
                             [--sections-only], --threshold 0.2 cut sensitivity, --no-sheet)
+  from-website <address>    A starter video from a website: its words, colours, fonts and pictures saved in a folder,
+                            and a scene of the real page in a browser window, the headline and its call to action
   from-beats <reel.json>    A reel from a few lines: brand + beats (headline, photo, split, list, proof, number, chart,
                             timeline, logo, close) built into a full scene, words kept clear of the apps' buttons, the credit on the close frame;
                             --duration <s>, --rhythm <video.reference.json> (lengths snap to its moments), --music, --out
@@ -422,6 +425,26 @@ ${r.chapters.text}`, r);
       if (!json && process.stderr.isTTY) process.stderr.write('\n');
       print(`${map.summary}\n${fitted.sections.map((s) => `  ${s.name.padEnd(8)} ${s.from}-${s.to} s`).join('\n')}${a.fit ? `\n(fitted from ${map.duration} s to ${fitted.duration} s)` : ''}\n${out}${map.sheet ? `\n${map.sheet}` : ''}${marked}`, { ...fitted, out });
       return 0;
+    }
+    case 'from-website': {
+      const w = await import('./studio-website.mjs');
+      const fs = await import('node:fs');
+      const { join } = await import('node:path');
+      if (!/^https?:\/\//i.test(file || '')) { print('Give the website address, starting with https://.', {}); return 1; }
+      const site = await w.readWebsite(file, typeof a.out === 'string' ? a.out : undefined);
+      const f = site.facts;
+      let msg = `${site.dir}: ${w.siteName(f)} · "${f.headline || ''}" · call to action "${f.cta || ''}"\n  pictures: ${Object.entries(site.files).map(([k, v]) => `${k}.jpg ${v.width}x${v.height}`).join(', ')}\n  words: ${join(site.dir, 'site.json')}`;
+      let issues = [], errors = [], out = null;
+      if (!a['read-only']) {
+        const r = w.websiteScene(site, { format: typeof a.format === 'string' ? a.format : '16x9' });
+        out = join(site.dir, 'scene.json');
+        fs.writeFileSync(out, JSON.stringify(r.scene, null, 2));
+        const c = await checkScene(r.scene, { player: a.player });
+        issues = c.issues; errors = c.errors;
+        msg += `\n  scene: ${out} (${r.scene.duration} s)\n${r.scene.markers.map((m) => `    ${m.t} s  ${m.label}`).join('\n')}\n  Check scene: ${errors.length ? `can't be played: ${errors.join('; ')}` : issues.length ? `${issues.length} note(s) (run check to list them)` : 'no issues'}`;
+      }
+      print(msg, { dir: site.dir, facts: f, files: site.files, scene: out, errors, issues });
+      return errors.length ? 1 : 0;
     }
     case 'from-beats': {
       const bt = await import('./studio-beats.mjs');
