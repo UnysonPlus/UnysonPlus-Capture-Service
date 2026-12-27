@@ -7,7 +7,9 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from
 import { basename, dirname, extname, join, resolve } from 'node:path';
 import { playerBase as defaultPlayer } from './studio-tools.mjs';
 
-export const LOGO_STYLES = ['draw', 'letters', 'wipe', 'circle', 'pop'];
+export const LOGO_STYLES = ['draw', 'trace', 'letters', 'wipe', 'circle', 'pop'];
+/** Stings: a logo reveal built as a whole composition (light, particles, camera, sound), like a motion-design ident. */
+export const LOGO_STINGS = ['trace', '3d-turn'];
 const FORMATS = { '16:9': ['16x9', [16, 9]], '1:1': ['1x1', [1, 1]], '9:16': ['9x16', [9, 16]], '4:5': ['4x5', [4, 5]] };
 const fail = (m) => Object.assign(new Error(m), { code: 400 });
 const r2 = (v) => Math.round(v * 100) / 100;
@@ -91,6 +93,27 @@ export async function logoAnimation(o = {}) {
   for (const k of ['draw', 'stagger', 'width', 'rise']) if (Number.isFinite(Number(o[k])) && o[k] !== undefined && o[k] !== null && o[k] !== '') params[k] = Number(o[k]);
   if (o.stroke) params.stroke = String(o.stroke);
   if (o.from) params.from = String(o.from);
+  if (o.sting) {
+    const sting = String(o.sting);
+    if (!LOGO_STINGS.includes(sting)) throw fail(`The sting must be one of: ${LOGO_STINGS.join(', ')}.`);
+    if (!isSvg) throw fail(`The "${sting}" sting needs the logo as an SVG (it traces or extrudes the logo's own shapes).`);
+    const scene = stingScene(sting, { name, fmt, aspect, transparent, background, media, svgText, w, h, accent: o.accent, color: o.color, hold, alt: o.alt, sound: o.sound !== false });
+    const sceneFile = join(dir, 'scene.json');
+    writeFileSync(sceneFile, JSON.stringify(scene, null, 2));
+    let lottie = null;
+    if (o.lottie !== false) {
+      try { lottie = await logoLottieFile(svgText, { style: sting === 'trace' ? 'trace' : 'pop', seconds: 2.4, hold: 0.6, size: Number(o.lottieSize) || 800, name }, join(dir, 'logo-reveal.json'), o.player); }
+      catch (e) { notes.push(`No Lottie file: ${e.message}`); }
+      if (lottie) notes.push(`The Lottie file is the plain ${sting === 'trace' ? 'trace' : 'pop'} reveal: Lottie has no glow, particles or 3D, so the full sting is a video (render it see-through for a website).`);
+    }
+    let project = null;
+    if (o.project !== false) {
+      const { sceneIntoProject } = await import('./studio-workspace.mjs');
+      project = sceneIntoProject(sceneFile, typeof o.project === 'string' ? o.project : name);
+    }
+    return { dir, sceneFile, style: `sting ${sting}`, seconds: scene.duration - hold, hold, format: fmt, transparent, lottie, project, notes };
+  }
+
   const start = 0.3, duration = r2(start + seconds + hold);
   const scene = {
     format: 'unysonplus-scene', version: 1, title: name, duration, mode: 'video',
@@ -119,6 +142,98 @@ export async function logoAnimation(o = {}) {
     project = sceneIntoProject(sceneFile, typeof o.project === 'string' ? o.project : name);
   }
   return { dir, sceneFile, style, seconds, hold, format: fmt, transparent, lottie, project, notes };
+}
+
+/** A dark stage with a soft pool of light in the middle, the backdrop both stings share (skipped when see-through). */
+function stingBackdrop(accent, transparent, background) {
+  const layers = [];
+  if (!transparent) layers.push({ id: 'bg', type: 'shape', name: 'Background', shape: 'rect', box: { x: 50, y: 50, w: 100, h: 100 }, start: 0,
+    fill: `radial-gradient(ellipse 70% 60% at 50% 50%, ${mix(background, '#ffffff', 0.06)} 0%, ${background} 55%, ${mix(background, '#000000', 0.6)} 100%)`, clips: [] });
+  return layers;
+}
+
+/** Mixes two #rrggbb colours (t = 0 is a, 1 is b). */
+function mix(a, b, t) {
+  const p = (c) => { const m = /^#?([0-9a-f]{6})$/i.exec(String(c).trim()); return m ? [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16)) : [13, 24, 26]; };
+  const A = p(a), B = p(b);
+  return '#' + A.map((v, i) => Math.round(v + (B[i] - v) * t).toString(16).padStart(2, '0')).join('');
+}
+const rgba = (hex, a) => { const m = /^#?([0-9a-f]{6})$/i.exec(String(hex).trim()); const v = m ? [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16)) : [255, 255, 255]; return `rgba(${v.join(',')},${a})`; };
+
+/**
+ * The scene of a sting. trace: light runs round every outline of the logo, a flare and sparks fire where the fill
+ * lands, dust drifts in the light and a sheen crosses the finished logo, under a slow push-in. 3d-turn: the logo,
+ * extruded in metal, swings in out of the dark as the camera moves in, lands with a low hit and settles into the
+ * flat logo, which catches a glint.
+ */
+export function stingScene(sting, c) {
+  const accent = /^#[0-9a-f]{6}$/i.test(String(c.accent || '')) ? c.accent : '#7fd8ff';
+  const bg = c.transparent ? 'transparent' : c.background;
+  const W = r2(c.w), H = r2(c.h);
+  const sfx = (src, start, volume = 1) => ({ id: `sfx-${src.replace(/[^a-z]/g, '')}-${Math.round(start * 10)}`, src: `sfx:${src}`, start: r2(start), volume, role: 'sfx' });
+  const layers = [...stingBackdrop(accent, c.transparent, c.background)];
+  const audio = [];
+  let end, poster;
+  // A pool of the accent's light behind the logo, that blooms on the hit and stays lit.
+  const haze = (peak, settle) => ({ id: 'haze', type: 'shape', name: 'Light pool', shape: 'ellipse', box: { x: 50, y: 50, w: r2(W * 1.7), h: r2(H * 3.2) }, start: 0,
+    fill: `radial-gradient(closest-side, ${rgba(accent, 0.42)}, ${rgba(accent, 0.12)} 55%, transparent)`, clips: [
+      { id: 'haze-k', preset: 'keyframes', start: 0, duration: r2(settle + 0.9), params: { frames: [{ t: 0, opacity: 0, scale: 0.7 }, { t: r2(peak), opacity: 1, scale: 1.08, ease: 'power2.in' }, { t: r2(settle + 0.9), opacity: 0.45, scale: 1, ease: 'power2.out' }] } }] });
+  // A thin anamorphic flare through the middle on the hit.
+  const flare = (at) => ({ id: 'flare', type: 'shape', name: 'Flare', shape: 'rect', box: { x: 50, y: 50, w: 110, h: 0.5 }, start: 0,
+    fill: `linear-gradient(90deg, transparent, ${rgba(accent, 0.5)} 30%, #ffffff 50%, ${rgba(accent, 0.5)} 70%, transparent)`, clips: [
+      { id: 'flare-k', preset: 'keyframes', start: r2(at - 0.12), duration: 1, params: { frames: [{ t: 0, opacity: 0, scale: 0.25 }, { t: 0.12, opacity: 1, scale: 1, ease: 'power3.out' }, { t: 1, opacity: 0, scale: 1.25, ease: 'power2.out' }] } }] });
+  const dust = (from, len) => ({ id: 'dust', type: 'shape', name: 'Dust', shape: 'rect', box: { x: 50, y: 50, w: 100, h: 100 }, start: 0, fill: 'transparent', clips: [
+    { id: 'dust-p', preset: 'particles', start: r2(from), duration: r2(len), params: { count: 46, size: 0.35, speed: 0.04, direction: 'drift', color: mix(accent, '#ffffff', 0.5), twinkle: true } },
+    { id: 'dust-k', preset: 'keyframes', start: r2(from), duration: 1.2, params: { frames: [{ t: 0, opacity: 0 }, { t: 1.2, opacity: 0.7 }] } }] });
+
+  if (sting === 'trace') {
+    const t0 = 0.35, trace = 2.9, hit = r2(t0 + trace * 0.644);
+    const sheenAt = r2(t0 + trace + 0.35);
+    end = r2(sheenAt + 1 + c.hold);
+    poster = r2(sheenAt + 1.05);
+    layers.push(haze(hit, hit + 0.4), dust(hit - 0.2, end - hit + 0.2), flare(hit));
+    layers.push({ id: 'logo', type: 'image', name: 'Logo', src: c.media, alt: c.alt ?? 'Logo', fit: 'contain', box: { x: 50, y: 50, w: W, h: H }, start: 0, clips: [
+      { id: 'logo-trace', preset: 'logo-reveal', start: t0, duration: trace, ease: 'power2.inOut', params: { style: 'trace', draw: 0.7, stagger: 0.5, stroke: mix(accent, '#ffffff', 0.25), width: 0.32 } },
+      { id: 'logo-sheen', preset: 'sheen', start: sheenAt, duration: 1, params: { angle: 115, width: 18, strength: 0.6, color: '#ffffff' } },
+      { id: 'logo-glint', preset: 'glow', start: sheenAt, duration: 0.45, params: { direction: 'in', color: accent, size: 0.9, strength: 0.7 } },
+      { id: 'logo-cool', preset: 'glow', start: r2(sheenAt + 0.45), duration: 0.9, params: { direction: 'out', color: accent, size: 0.9, strength: 0.7 } },
+    ] });
+    if (c.sound) audio.push(sfx('shimmer', t0, 0.55), sfx('riser', r2(hit - 1.55), 0.7), sfx('impact', r2(hit - 0.04), 0.9), sfx('sparkle', r2(sheenAt + 0.05), 0.5));
+  } else {
+    const t0 = 0.2, land = 1.85, flat = r2(land + 0.55), sheenAt = r2(flat + 0.55);
+    end = r2(sheenAt + 1 + c.hold);
+    poster = r2(sheenAt + 1.05);
+    const model = { kind: 'svg', src: c.media, depth: 0.22, bevel: 0.5 };
+    layers.push(haze(land, land + 0.3), dust(land - 0.3, end - land + 0.3), flare(land));
+    layers.push({ id: 'shadow', type: 'shape', name: 'Shadow', shape: 'ellipse', box: { x: 50, y: r2(50 + H * 0.62), w: r2(W * 0.9), h: r2(H * 0.22) }, start: 0,
+      fill: 'radial-gradient(closest-side, rgba(0,0,0,0.55), transparent)', clips: [
+        { id: 'shadow-k', preset: 'keyframes', start: t0, duration: r2(land - t0), params: { frames: [{ t: 0, opacity: 0, scale: 0.4 }, { t: r2(land - t0), opacity: 1, scale: 1, ease: 'power3.out' }] } }] });
+    layers.push({ id: 'logo-3d', type: 'model', name: 'Logo in 3D', model, material: { color: c.color || '#eef6f3', finish: 'metal' }, light: 1.25, box: { x: 50, y: 50, w: r2(W * 1.25), h: r2(H * 1.6) }, start: 0, end: r2(flat + 0.5), alt: '', clips: [
+      { id: 'turn-in', preset: 'tumble-in', start: t0, duration: r2(land - t0), ease: 'power2.out', params: { direction: 'in', turn: -160, tilt: 35, scale: 0.5 } },
+      { id: 'turn-push', preset: 'camera-push', start: t0, duration: r2(land - t0 + 0.4), ease: 'power2.out', params: { direction: 'in', distance: 2 } },
+      { id: 'turn-fadein', preset: 'fade', start: t0, duration: 0.6, params: { direction: 'in', y: 0 } },
+      { id: 'turn-fadeout', preset: 'fade', start: flat, duration: 0.45, params: { direction: 'out', y: 0 } },
+    ] });
+    layers.push({ id: 'logo', type: 'image', name: 'Logo', src: c.media, alt: c.alt ?? 'Logo', fit: 'contain', box: { x: 50, y: 50, w: W, h: H }, start: r2(flat - 0.05), clips: [
+      { id: 'logo-in', preset: 'fade', start: r2(flat - 0.05), duration: 0.45, params: { direction: 'in', y: 0 } },
+      { id: 'logo-sheen', preset: 'sheen', start: sheenAt, duration: 1, params: { angle: 115, width: 18, strength: 0.6, color: '#ffffff' } },
+      { id: 'logo-glint', preset: 'glow', start: sheenAt, duration: 0.45, params: { direction: 'in', color: accent, size: 0.9, strength: 0.7 } },
+      { id: 'logo-cool', preset: 'glow', start: r2(sheenAt + 0.45), duration: 0.9, params: { direction: 'out', color: accent, size: 0.9, strength: 0.7 } },
+    ] });
+    if (c.sound) audio.push(sfx('whoosh', t0, 0.8), sfx('swell', t0, 0.45), sfx('sub-hit', r2(land - 0.05), 0.9), sfx('sparkle', r2(sheenAt + 0.05), 0.5));
+  }
+  // A slow push-in on everything but the backdrop: the camera drifting closer the whole time.
+  const back = layers.filter((l) => l.id === 'bg');
+  const camera = { id: 'camera', type: 'group', name: 'Camera', start: 0, layers: layers.filter((l) => l.id !== 'bg'), clips: [
+    { id: 'camera-push', preset: 'keyframes', start: 0, duration: end, ease: 'none', params: { frames: [{ t: 0, scale: sting === 'trace' ? 0.9 : 0.97 }, { t: end, scale: 1.03, ease: 'power1.out' }] } }] };
+  layers.length = 0; layers.push(...back, camera);
+  return {
+    format: 'unysonplus-scene', version: 1, title: c.name, duration: end, mode: 'video',
+    video: { formats: [c.fmt], fps: 30, platform: 'none', ...(c.transparent ? { transparent: true } : {}) },
+    stage: { breakpoints: [{ id: c.fmt, label: c.fmt.replace('x', ':'), minWidth: 0, aspect: c.aspect }], background: bg },
+    playback: { trigger: 'load', loop: false, posterTime: poster },
+    layers, ...(audio.length ? { audio } : {}),
+  };
 }
 
 export function logoText(r) {

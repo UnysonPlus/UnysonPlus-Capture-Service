@@ -8,7 +8,7 @@
 //   node studio-cli.mjs stills <scene.json> [--times 1.2,3.5] [--out folder] [--width 1280]
 //   node studio-cli.mjs render <scene.json> [--out video.mp4] [--width 1920 --height 1080] [--fps 30] [--format mp4|webm|mov] [--fresh]
 //                              [--transparent] [--composite] [--cover]
-//   node studio-cli.mjs logo <logo.svg|png> [--style draw|letters|wipe|circle|pop] [--seconds 2.2] [--hold 1.2] [--aspect 16:9|1:1|9:16|4:5] [--background "#0d181a"|transparent] [--out dir] [--name N] [--no-lottie] [--no-project]
+//   node studio-cli.mjs logo <logo.svg|png> [--sting trace|3d-turn [--accent #hex] [--color #hex] [--no-sound]] [--style draw|trace|letters|wipe|circle|pop] [--seconds 2.2] [--hold 1.2] [--aspect 16:9|1:1|9:16|4:5] [--background "#0d181a"|transparent] [--out dir] [--name N] [--no-lottie] [--no-project]
 //   node studio-cli.mjs line-chart <scene.json> --data "Jan 12; Feb 18; Mar 15" [--data-file numbers.txt] [--title T] [--prefix $] [--suffix k] [--at 0] [--seconds 4] [--window 6] [--out file]
 //   node studio-cli.mjs review <scene.json> [--brief "point; point" | --brief-file brief.txt] [--out folder]
 //   node studio-cli.mjs timeline <scene.json> [--from 0 --to 10] [--frames 8] [--out timeline.png]
@@ -61,7 +61,10 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
                             and fills; letters: its letters rise; wipe, circle, pop: any logo, a bitmap too), plus the same
                             reveal as a Lottie file (logo-reveal.json, SVG only) for a website preloader. --seconds, --hold,
                             --aspect 16:9|1:1|9:16|4:5, --background "#hex"|transparent, --stroke, --width, --stagger,
-                            --direction out (an exit). Render the video only when asked (render --transparent for see-through).
+                            --direction out (an exit). --style trace: light runs round the outlines, then a flash.
+                            --sting trace|3d-turn: a whole logo sting (light trace; or the logo in 3D metal turning in),
+                            with --accent "#hex" (the light, use the brand colour), --color (3D metal), --no-sound.
+                            Render the video only when asked (render --transparent for see-through).
   line-chart <scene.json>   Adds a line chart that draws itself from --data / --data-file (label value a line),
                             a dot riding its tip, values popping up as it reaches them; --window N points across.
   review <scene.json>       A fuller review in --out (default review/ beside the scene): a storyboard of 16 frames, close-ups
@@ -260,7 +263,7 @@ async function main() {
       const opt = (k) => (a[k] !== undefined && a[k] !== true ? a[k] : undefined);
       const r = await logoAnimation({ logo: file, style: opt('style'), seconds: opt('seconds'), hold: opt('hold'), aspect: opt('aspect'), background: opt('background'),
         out: opt('out'), name: opt('name'), stroke: opt('stroke'), width: opt('width'), stagger: opt('stagger'), draw: opt('draw'), rise: opt('rise'), from: opt('from'),
-        direction: opt('direction'), ease: opt('ease'), size: opt('size'), lottie: a['no-lottie'] ? false : undefined, project: a['no-project'] ? false : undefined, player: a.player });
+        direction: opt('direction'), ease: opt('ease'), size: opt('size'), sting: opt('sting'), accent: opt('accent'), color: opt('color'), sound: a['no-sound'] ? false : undefined, lottie: a['no-lottie'] ? false : undefined, project: a['no-project'] ? false : undefined, player: a.player });
       print(logoText(r), r);
       return 0;
     }
