@@ -275,6 +275,35 @@ const TOOLS = [
     },
   },
   {
+    name: 'logo_animation',
+    description: `Logo animation in one call: give a logo file and get a Kinetic Scenes project where the logo reveals itself, plus the same reveal as a Lottie file for a website preloader. Styles: "draw" (an SVG logo's outline is drawn stroke by stroke, left to right, then filled), "letters" (each letter rises into place), "wipe", "circle" (opens from the middle) and "pop" (pops in and settles); draw and letters need an SVG (a bitmap gets wipe or pop). A traced logo that is ONE path is split into its letters by itself (holes stay with their letter). direction "out" plays it backwards as an exit. background "transparent" makes a see-through video scene. The Lottie file (logo-reveal.json beside the scene, SVG logos only) carries the same pieces and timing. Returns the project's preview link: look at it with scene_stills across the reveal, then give the person the link. Render the video only when they ask (scene_render; transparent: true for a WebM with alpha). In an existing scene, add the clip yourself instead: { "preset": "logo-reveal", "params": { "style": "draw" } } on an image (or text) layer.`,
+    inputSchema: { type: 'object', properties: {
+      logo: { type: 'string', description: 'Path to the logo file (SVG best; PNG, JPG, WebP for wipe, circle, pop).' },
+      style: { type: 'string', enum: ['draw', 'letters', 'wipe', 'circle', 'pop'], description: 'Default draw for an SVG, wipe for a bitmap.' },
+      seconds: { type: 'number', description: 'How long the reveal takes (default 2.2).' },
+      hold: { type: 'number', description: 'Seconds the finished logo stays (default 1.2).' },
+      aspect: { type: 'string', enum: ['16:9', '1:1', '9:16', '4:5'], description: 'Default 16:9.' },
+      background: { type: 'string', description: 'A CSS colour (default #0d181a) or "transparent".' },
+      direction: { type: 'string', enum: ['in', 'out'] },
+      stroke: { type: 'string', description: 'Draw: the outline colour (default the logo\'s own).' },
+      width: { type: 'number', description: 'Draw: outline width, % of the logo width (default 0.45).' },
+      draw: { type: 'number', description: 'Draw: part of the time spent drawing before the fill (0.2 to 0.95, default 0.7).' },
+      stagger: { type: 'number', description: '0 (all pieces together) to 1 (one after another), default 0.55.' },
+      rise: { type: 'number', description: 'Letters: how far each rises, % of the logo height (default 35).' },
+      from: { type: 'string', enum: ['left', 'right', 'top', 'bottom'], description: 'Wipe: the side it starts from.' },
+      ease: { type: 'string', description: 'Ease name (default power2.out).' },
+      size: { type: 'number', description: 'The logo\'s width, % of the stage (default 56 wide, 70 tall; never taller than 40 %).' },
+      name: { type: 'string', description: 'Project name.' },
+      out: { type: 'string', description: 'Folder for the scene and the Lottie file (default beside the logo).' },
+      lottie: { type: 'boolean', description: 'Make the Lottie file (default true for an SVG).' },
+      project: { type: 'boolean', description: 'Put it in the workspace (default true).' },
+    }, required: ['logo'] },
+    run: async (a) => {
+      const { logoAnimation, logoText } = await import('./studio-logo.mjs');
+      return [text(logoText(await logoAnimation(a)))];
+    },
+  },
+  {
     name: 'scene_line_chart',
     description: `Line chart from numbers: adds a chart that draws itself. The line grows point by point at a steady pace, a dot in the line's colour rides its tip, each value pops up the moment the line reaches it (the last one larger, in the line's colour) and its label fades in underneath. With more points than "window", the chart is laid out wider than the stage and pans so the tip holds about two thirds across, and points that pan away fade before the stage's edge. Everything is ordinary layers and clips in one group (a path with Draw, a dot with Follow path, texts with Pop, the plot with Keyframes), so it scrubs, exports and stays editable. Give points as [{label, value}] or data as text (one "label value" a line, or two CSV columns; k / M / % and currency signs are read). Sizes and positions are % of the stage; height 0 suits the stage's shape. Lengthens the scene if the chart runs past its end. Saves the scene to scene_path; check it with scene_stills across the draw.`,
     inputSchema: { type: 'object', properties: { scene_path: sceneArg.scene_path, points: { type: 'array', items: { type: 'object', properties: { label: { type: 'string' }, value: { type: 'number' } }, required: ['label', 'value'] } }, data: { type: 'string', description: 'The numbers as text instead of points.' }, title: { type: 'string' }, prefix: { type: 'string', description: 'Before each value, e.g. "$".' }, suffix: { type: 'string', description: 'After each value, e.g. "k" or "%".' }, color: { type: 'string', description: 'The line (default #2AD38B).' }, textColor: { type: 'string', description: 'Labels, values and grid (default #ffffff).' }, at: { type: 'number', description: 'Seconds into the scene (default 0).' }, seconds: { type: 'number', description: 'How long the line takes to draw (default: about 0.55 s a point, at least 3 s, so each value stays on screen long enough to read).' }, window: { type: 'number', description: 'Points across at once; with more, the view follows the tip (default 6; 0 = all fit).' }, fromZero: { type: 'boolean', description: 'Start the value axis at zero.' }, x: { type: 'number' }, y: { type: 'number' }, w: { type: 'number' }, h: { type: 'number' }, id: { type: 'string', description: 'Layer id prefix (default "chart").' } }, required: ['scene_path'] },
