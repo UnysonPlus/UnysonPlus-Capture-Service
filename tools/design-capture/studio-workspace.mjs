@@ -13,28 +13,45 @@ import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, sta
 import { homedir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 const SCENE = 'scene.json';
 
 let documents = null;
 /**
- * The person's Documents folder where it really is: Windows lets it be moved (to another drive, to OneDrive), so ask
- * Windows; Linux has xdg-user-dir; a Mac's is always ~/Documents.
+ * The person's Documents folder where it really is: Windows lets it be moved (to another drive, to OneDrive), so read
+ * where Windows keeps it (the registry answers at once; PowerShell is the second try, and it can take many seconds to
+ * start on a busy computer, which once sent projects to C: while the real Documents folder was on E:). Linux has
+ * xdg-user-dir; a Mac's is always ~/Documents. A fallback is not kept, so the next call asks again.
  */
 function documentsDir() {
   if (documents) return documents;
-  const ask = (cmd, args) => { try { const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 8000, windowsHide: true }); return r.status === 0 ? r.stdout.trim() : ''; } catch { return ''; } };
-  const found = process.platform === 'win32' ? ask('powershell.exe', ['-NoProfile', '-Command', "[Environment]::GetFolderPath('MyDocuments')"])
-    : process.platform === 'linux' ? ask('xdg-user-dir', ['DOCUMENTS']) : '';
-  documents = found && existsSync(found) ? found : join(homedir(), 'Documents');
-  return documents;
+  const ask = (cmd, args, timeout = 8000) => { try { const r = spawnSync(cmd, args, { encoding: 'utf8', timeout, windowsHide: true }); return r.status === 0 ? r.stdout.trim() : ''; } catch { return ''; } };
+  let found = '';
+  if (process.platform === 'win32') {
+    const reg = ask('reg', ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders', '/v', 'Personal']);
+    const m = reg.match(/Personal\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
+    if (m) found = m[1].trim().replace(/%([^%]+)%/g, (all, v) => process.env[v] ?? process.env[v.toUpperCase()] ?? all);
+    if (!found || found.includes('%') || !existsSync(found)) found = ask('powershell.exe', ['-NoProfile', '-Command', "[Environment]::GetFolderPath('MyDocuments')"], 30000);
+  } else if (process.platform === 'linux') found = ask('xdg-user-dir', ['DOCUMENTS']);
+  if (found && existsSync(found)) return (documents = found);
+  return join(homedir(), 'Documents');
 }
 export const defaultRoot = () => join(documentsDir(), 'Kinetic Scenes');
 let chosenRoot; // the folder chosen in the Studio (kept in the kit's settings)
 
 /** Where the workspace is: KINETIC_WORKSPACE, else the folder chosen in the Studio, else Documents/Kinetic Scenes. */
 export function workspaceRoot() {
-  if (chosenRoot === undefined) chosenRoot = null;
+  // The folder chosen in the Studio applies to the CLI and the MCP tools too: read it from the kit's settings
+  // (studio-addons.mjs keeps them in addons.json) the first time, without waiting on the async import.
+  if (chosenRoot === undefined) {
+    try {
+      const assembled = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+      const file = basename(assembled) === 'assembled' ? join(assembled, 'addons.json') : join(homedir(), '.unysonplus', 'addons.json');
+      const v = JSON.parse(readFileSync(file, 'utf8'))['kinetic-workspace'];
+      chosenRoot = typeof v === 'string' && v && existsSync(v) ? v : null;
+    } catch { chosenRoot = null; }
+  }
   const root = process.env.KINETIC_WORKSPACE ? resolve(process.env.KINETIC_WORKSPACE) : chosenRoot || defaultRoot();
   mkdirSync(root, { recursive: true });
   return root;
