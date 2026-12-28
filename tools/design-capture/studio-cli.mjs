@@ -8,7 +8,7 @@
 //   node studio-cli.mjs stills <scene.json> [--times 1.2,3.5] [--out folder] [--width 1280]
 //   node studio-cli.mjs render <scene.json> [--out video.mp4] [--width 1920 --height 1080] [--fps 30] [--format mp4|webm|mov] [--fresh]
 //                              [--transparent] [--composite] [--cover]
-//   node studio-cli.mjs logo <logo.svg|png> [--sting trace|3d-turn [--accent #hex] [--color #hex] [--no-sound]] [--style draw|trace|letters|wipe|circle|pop] [--seconds 2.2] [--hold 1.2] [--aspect 16:9|1:1|9:16|4:5] [--background "#0d181a"|transparent] [--out dir] [--name N] [--no-lottie] [--no-project]
+//   node studio-cli.mjs logo <logo.svg|png> [--sting trace|3d-turn|particles|shatter|glitch|ink [--accent #hex] [--color #hex] [--no-sound]] [--style draw|trace|letters|wipe|circle|pop] [--seconds 2.2] [--hold 1.2] [--aspect 16:9|1:1|9:16|4:5] [--background "#0d181a"|transparent] [--out dir] [--name N] [--no-lottie] [--no-project]
 //   node studio-cli.mjs line-chart <scene.json> --data "Jan 12; Feb 18; Mar 15" [--data-file numbers.txt] [--title T] [--prefix $] [--suffix k] [--at 0] [--seconds 4] [--window 6] [--out file]
 //   node studio-cli.mjs review <scene.json> [--brief "point; point" | --brief-file brief.txt] [--out folder]
 //   node studio-cli.mjs timeline <scene.json> [--from 0 --to 10] [--frames 8] [--out timeline.png]
@@ -62,7 +62,8 @@ const HELP = `Kinetic Scenes tools (Unyson+ AI Dev Kit)
                             reveal as a Lottie file (logo-reveal.json, SVG only) for a website preloader. --seconds, --hold,
                             --aspect 16:9|1:1|9:16|4:5, --background "#hex"|transparent, --stroke, --width, --stagger,
                             --direction out (an exit). --style trace: light runs round the outlines, then a flash.
-                            --sting trace|3d-turn: a whole logo sting (light trace; or the logo in 3D metal turning in),
+                            --sting trace|3d-turn|particles|shatter|glitch|ink: a whole logo sting (light trace; the logo in 3D metal
+                            turning in; grains blowing together; shards slamming together; a broken signal; ink and a brush),
                             with --accent "#hex" (the light, use the brand colour), --color (3D metal), --no-sound.
                             Render the video only when asked (render --transparent for see-through).
   line-chart <scene.json>   Adds a line chart that draws itself from --data / --data-file (label value a line),

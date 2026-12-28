@@ -9,7 +9,7 @@ import { playerBase as defaultPlayer } from './studio-tools.mjs';
 
 export const LOGO_STYLES = ['draw', 'trace', 'letters', 'wipe', 'circle', 'pop'];
 /** Stings: a logo reveal built as a whole composition (light, particles, camera, sound), like a motion-design ident. */
-export const LOGO_STINGS = ['trace', '3d-turn'];
+export const LOGO_STINGS = ['trace', '3d-turn', 'particles', 'shatter', 'glitch', 'ink'];
 const FORMATS = { '16:9': ['16x9', [16, 9]], '1:1': ['1x1', [1, 1]], '9:16': ['9x16', [9, 16]], '4:5': ['4x5', [4, 5]] };
 const fail = (m) => Object.assign(new Error(m), { code: 400 });
 const r2 = (v) => Math.round(v * 100) / 100;
@@ -102,16 +102,17 @@ export async function logoAnimation(o = {}) {
     writeFileSync(sceneFile, JSON.stringify(scene, null, 2));
     let lottie = null;
     if (o.lottie !== false) {
-      try { lottie = await logoLottieFile(svgText, { style: sting === 'trace' ? 'trace' : 'pop', seconds: 2.4, hold: 0.6, size: Number(o.lottieSize) || 800, name }, join(dir, 'logo-reveal.json'), o.player); }
+      const plain = { trace: 'trace', ink: 'wipe', glitch: 'letters' }[sting] || 'pop';
+      try { lottie = await logoLottieFile(svgText, { style: plain, seconds: 2.4, hold: 0.6, size: Number(o.lottieSize) || 800, name }, join(dir, 'logo-reveal.json'), o.player); }
       catch (e) { notes.push(`No Lottie file: ${e.message}`); }
-      if (lottie) notes.push(`The Lottie file is the plain ${sting === 'trace' ? 'trace' : 'pop'} reveal: Lottie has no glow, particles or 3D, so the full sting is a video (render it see-through for a website).`);
+      if (lottie) notes.push(`The Lottie file is the plain ${plain} reveal: Lottie has no glow, particles or 3D, so the full sting is a video (render it see-through for a website).`);
     }
     let project = null;
     if (o.project !== false) {
       const { sceneIntoProject } = await import('./studio-workspace.mjs');
       project = sceneIntoProject(sceneFile, typeof o.project === 'string' ? o.project : name);
     }
-    return { dir, sceneFile, style: `sting ${sting}`, seconds: scene.duration - hold, hold, format: fmt, transparent, lottie, project, notes };
+    return { dir, sceneFile, style: `sting ${sting}`, seconds: r2(scene.duration - hold), hold, format: fmt, transparent, lottie, project, notes };
   }
 
   const start = 0.3, duration = r2(start + seconds + hold);
@@ -199,6 +200,71 @@ export function stingScene(sting, c) {
       { id: 'logo-cool', preset: 'glow', start: r2(sheenAt + 0.45), duration: 0.9, params: { direction: 'out', color: accent, size: 0.9, strength: 0.7 } },
     ] });
     if (c.sound) audio.push(sfx('shimmer', t0, 0.55), sfx('riser', r2(hit - 1.55), 0.7), sfx('impact', r2(hit - 0.04), 0.9), sfx('sparkle', r2(sheenAt + 0.05), 0.5));
+  } else if (sting !== '3d-turn') {
+    // The four effect stings share their ending: the logo lands at `land` with a flare and a bloom of light, dust
+    // drifts in, then a glint and a sheen cross it.
+    const finish = (land, poolScale = 1) => {
+      const sheenAt = r2(land + 0.75);
+      end = r2(sheenAt + 1 + c.hold);
+      poster = r2(sheenAt + 1.05);
+      layers.push(haze(land, land + 0.4), dust(land - 0.1, end - land + 0.1), flare(land));
+      if (poolScale !== 1) layers.find((l) => l.id === 'haze').box.w = r2(W * 1.7 * poolScale);
+      return [
+        { id: 'logo-glint', preset: 'glow', start: sheenAt, duration: 0.45, params: { direction: 'in', color: accent, size: 0.9, strength: 0.7 } },
+        { id: 'logo-sheen', preset: 'sheen', start: sheenAt, duration: 1, params: { angle: 115, width: 18, strength: 0.6, color: '#ffffff' } },
+        { id: 'logo-cool', preset: 'glow', start: r2(sheenAt + 0.45), duration: 0.9, params: { direction: 'out', color: accent, size: 0.9, strength: 0.7 } },
+      ];
+    };
+    const logo = (clips) => ({ id: 'logo', type: 'image', name: 'Logo', src: c.media, alt: c.alt ?? 'Logo', fit: 'contain', box: { x: 50, y: 50, w: W, h: H }, start: 0, clips });
+    if (sting === 'particles') {
+      // A cloud of the accent's grains swirls in the dark, then the wind carries them together into the logo.
+      const t0 = 0.3, build = 2.2, land = r2(t0 + 0.4 + build);
+      const tail = finish(land);
+      layers.splice(layers.length - 3, 0, { id: 'swarm', type: 'shape', name: 'Grains', shape: 'rect', box: { x: 50, y: 50, w: r2(W * 1.6), h: r2(H * 2.4) }, start: 0, fill: 'transparent', clips: [
+        { id: 'swarm-p', preset: 'particles', start: 0, duration: r2(land + 0.3), params: { count: 90, size: 0.45, speed: 0.35, direction: 'drift', color: mix(accent, '#ffffff', 0.35), twinkle: true } },
+        { id: 'swarm-k', preset: 'keyframes', start: 0, duration: r2(land + 0.3), params: { frames: [{ t: 0, opacity: 0, scale: 1.3 }, { t: 0.6, opacity: 0.9, scale: 1.2 }, { t: r2(land - 0.2), opacity: 0.8, scale: 0.85, ease: 'power2.in' }, { t: r2(land + 0.3), opacity: 0, scale: 0.7 }] } }] });
+      layers.push(logo([{ id: 'logo-gather', preset: 'blow-away', start: r2(t0 + 0.4), duration: build, ease: 'power2.out', params: { direction: 'in', wind: 'left', grain: 0.45 } }, ...tail]));
+      if (c.sound) audio.push(sfx('swell', t0, 0.5), sfx('shimmer', r2(t0 + 0.5), 0.6), sfx('riser', r2(land - 1.5), 0.6), sfx('impact', r2(land - 0.04), 0.85), sfx('sparkle', r2(land + 0.8), 0.5));
+    } else if (sting === 'shatter') {
+      // Shards fly in out of the dark and slam together into the logo; a ring of light goes out from the impact.
+      const t0 = 0.45, fly = 1.25, land = r2(t0 + fly);
+      const tail = finish(land);
+      layers.push({ id: 'ring', type: 'shape', name: 'Shockwave', shape: 'ellipse', box: { x: 50, y: 50, w: r2(W * 0.9), ratio: 1 }, start: 0, fill: 'transparent', stroke: mix(accent, '#ffffff', 0.4), strokeWidth: 0.35, clips: [
+        { id: 'ring-k', preset: 'keyframes', start: r2(land - 0.02), duration: 0.9, params: { frames: [{ t: 0, opacity: 0, scale: 0.2 }, { t: 0.06, opacity: 0.9, scale: 0.35 }, { t: 0.9, opacity: 0, scale: 1.6, ease: 'power2.out' }] } }] });
+      layers.push(logo([
+        { id: 'logo-shards', preset: 'shatter', start: t0, duration: fly, ease: 'power3.in', params: { direction: 'in', x: 50, y: 50 } },
+        { id: 'logo-hit', preset: 'shake', start: land, duration: 0.3, params: { strength: 5 } }, ...tail]));
+      if (c.sound) audio.push(sfx('riser', r2(t0 - 0.1), 0.55), sfx('whoosh', r2(land - 0.45), 0.7), sfx('impact', r2(land - 0.03), 1), sfx('sub-hit', r2(land - 0.02), 0.8), sfx('sparkle', r2(land + 0.8), 0.5));
+    } else if (sting === 'glitch') {
+      // The logo cuts in on a broken signal: slices jump, colours split, scanlines roll; one more hiccup, then it
+      // locks and the signal clears.
+      const t0 = 0.4, lock = r2(t0 + 1.5);
+      const tail = finish(lock);
+      layers.push(logo([
+        { id: 'logo-glitch', preset: 'tr-glitch', start: t0, duration: 0.55, params: { direction: 'in', intensity: 90 } },
+        { id: 'logo-vhs', preset: 'scanlines', start: t0, duration: r2(lock - t0 + 0.15), params: { bleed: 1.1, jitter: 0.8, tracking: true } },
+        { id: 'logo-hiccup', preset: 'shake', start: r2(t0 + 0.95), duration: 0.22, params: { strength: 4 } },
+        { id: 'logo-hiccup2', preset: 'pixelate', start: r2(t0 + 0.95), duration: 0.3, ease: 'steps(4)', params: { direction: 'in', size: 18 } }, ...tail]));
+      if (c.sound) audio.push(sfx('glitch', r2(t0 - 0.02), 0.8), sfx('beep', r2(t0 + 0.5), 0.25), sfx('glitch', r2(t0 + 0.93), 0.6), sfx('impact', r2(lock - 0.03), 0.7), sfx('sparkle', r2(lock + 0.8), 0.5));
+    } else {
+      // Ink: a drop lands and spreads into a slowly moving pool of the accent colour, and the logo is brushed on
+      // over it in a few strokes.
+      const t0 = 0.3, spread = 1, paint = 1.5, land = r2(t0 + spread + paint - 0.3);
+      const tail = finish(land);
+      const pool = (id, k, size, col, alpha, delay) => ({ id, type: 'shape', name: 'Ink', shape: 'ellipse', box: { x: 50 + k, y: 50 - k / 2, w: r2(W * size), ratio: 1.6 }, start: r2(t0 + delay),
+        fill: `radial-gradient(closest-side, ${rgba(col, alpha)}, ${rgba(col, alpha * 0.85)} 70%, ${rgba(col, 0)})`, clips: [
+          { id: `${id}-flow`, preset: 'liquid', start: r2(t0 + delay), duration: r2(end - t0 - delay), params: { speed: 1.3 } },
+          { id: `${id}-k`, preset: 'keyframes', start: r2(t0 + delay), duration: r2(spread + 0.6), params: { frames: [{ t: 0, opacity: 0, scale: 0.05 }, { t: 0.25, opacity: 1, scale: 0.4, ease: 'power3.out' }, { t: r2(spread + 0.6), opacity: 0.55, scale: 1, ease: 'power2.out' }] } }] });
+      // Splatter: drops thrown out by the landing, each with its own size and distance.
+      const drops = [[-0.62, -0.5, 0.07], [0.7, -0.38, 0.05], [0.55, 0.62, 0.08], [-0.75, 0.42, 0.045], [0.08, -0.82, 0.04], [-0.2, 0.86, 0.06], [0.95, 0.1, 0.035]].map(([dx, dy, sz], i) => ({
+        id: `drop-${i + 1}`, type: 'shape', name: 'Ink drop', shape: 'ellipse', box: { x: r2(50 + dx * W * 0.62), y: r2(50 + dy * H * 1.25), w: r2(W * sz), ratio: 1 }, start: r2(t0 + 0.08 + i * 0.03),
+        fill: rgba(i % 2 ? accent : mix(accent, '#ffffff', 0.2), 0.9), clips: [
+          { id: `drop-${i + 1}-in`, preset: 'pop', start: r2(t0 + 0.08 + i * 0.03), duration: 0.35, ease: 'back.out(2)', params: { direction: 'in', from: 0 } },
+          { id: `drop-${i + 1}-k`, preset: 'keyframes', start: r2(t0 + 0.6), duration: 1.6, params: { frames: [{ t: 0, opacity: 1 }, { t: 1.6, opacity: 0.35, ease: 'power1.out' }] } }] }));
+      layers.splice(layers.length - 3, 0, pool('ink-a', 0, 1.25, mix(accent, c.background || '#0d181a', 0.45), 0.9, 0), pool('ink-b', 4, 0.8, accent, 0.55, 0.15), ...drops);
+      layers.push(logo([{ id: 'logo-brush', preset: 'brush', start: r2(t0 + spread - 0.3), duration: paint, ease: 'power1.inOut', params: { direction: 'in', strokes: 3, from: 'left' } }, ...tail]));
+      if (c.sound) audio.push(sfx('drop', t0, 0.7), sfx('swish', r2(t0 + spread - 0.25), 0.55), sfx('swish', r2(t0 + spread + 0.25), 0.45), sfx('swish', r2(t0 + spread + 0.75), 0.4), sfx('reveal', r2(land - 0.05), 0.6), sfx('sparkle', r2(land + 0.8), 0.5));
+    }
   } else {
     const t0 = 0.2, land = 1.85, flat = r2(land + 0.55), sheenAt = r2(flat + 0.55);
     end = r2(sheenAt + 1 + c.hold);
@@ -225,7 +291,7 @@ export function stingScene(sting, c) {
   // A slow push-in on everything but the backdrop: the camera drifting closer the whole time.
   const back = layers.filter((l) => l.id === 'bg');
   const camera = { id: 'camera', type: 'group', name: 'Camera', start: 0, layers: layers.filter((l) => l.id !== 'bg'), clips: [
-    { id: 'camera-push', preset: 'keyframes', start: 0, duration: end, ease: 'none', params: { frames: [{ t: 0, scale: sting === 'trace' ? 0.9 : 0.97 }, { t: end, scale: 1.03, ease: 'power1.out' }] } }] };
+    { id: 'camera-push', preset: 'keyframes', start: 0, duration: end, ease: 'none', params: { frames: [{ t: 0, scale: sting === '3d-turn' ? 0.97 : 0.9 }, { t: end, scale: 1.03, ease: 'power1.out' }] } }] };
   layers.length = 0; layers.push(...back, camera);
   return {
     format: 'unysonplus-scene', version: 1, title: c.name, duration: end, mode: 'video',
